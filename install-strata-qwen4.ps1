@@ -4,12 +4,19 @@
 # Скрипт можно запускать повторно: готовые шаги он пропускает.
 
 param(
-    [string]$ModelsDir = "D:\ModelsQwen\OpenUncensored\Qwen4-35B-A3B-Uncensored-GGUF",  # куда качать GGUF
-    [string]$WorkDir   = "D:\ModelsStrata\custom-qwen4-uncensored",                   # файлы Strata
-    [int]   $Context   = 131072,                                                      # 131072 или 262144
+    [string]$ModelsDir = "",        # куда качать GGUF (по умолчанию <диск>:\ModelsQwen\...)
+    [string]$WorkDir   = "",        # файлы Strata (по умолчанию <диск>:\ModelsStrata\...)
+    [int]   $Context   = 131072,    # 131072 или 262144
     [int]   $Port      = 8080
 )
 $ErrorActionPreference = "Stop"
+# Диск по умолчанию: D:, если он есть и на нём хватает места, иначе C:
+$base = "C:"
+$d = Get-PSDrive D -ErrorAction SilentlyContinue
+if ($d -and $d.Free -gt 65GB) { $base = "D:" }
+if (-not $ModelsDir) { $ModelsDir = "$base\ModelsQwen\OpenUncensored\Qwen4-35B-A3B-Uncensored-GGUF" }
+if (-not $WorkDir)   { $WorkDir   = "$base\ModelsStrata\custom-qwen4-uncensored" }
+Write-Host "Модель:  $ModelsDir`nStrata:  $WorkDir"
 $env:PYTHONUTF8 = "1"
 
 function Step($t) { Write-Host "`n=== $t ===" -ForegroundColor Cyan }
@@ -145,6 +152,7 @@ if errorlevel 1 pause
 "@ | Set-Content -Encoding ASCII $bat
 Write-Host "Запуск сервера: $bat"
 
+Start-Process explorer.exe $WorkDir
 Step "Готово"
 Write-Host @"
 1. Запусти $bat и дождись в окне строки о загрузке модели (1-3 минуты).

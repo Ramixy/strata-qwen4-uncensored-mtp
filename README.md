@@ -2,6 +2,15 @@
 
 Инструкция повторяет сборку, которая сейчас работает на этом ПК: RTX 4060 8 ГБ, 64 ГБ ОЗУ, драйвер 621, Strata Terminal 0.1.75, движок 0.1.74 CUDA 13. Скорость около 50–75 ток/с, MTP принимает примерно 60% черновиков.
 
+## Установка одной командой
+
+Открой **PowerShell** (Пуск → напиши `PowerShell` → Enter), вставь строку целиком и нажми Enter:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Ramixy/strata-qwen4-uncensored-mtp/main/install-strata-qwen4.ps1 -OutFile ~\install-strata-qwen4.ps1; & ~\install-strata-qwen4.ps1"
+```
+
+Сам адрес репозитория в PowerShell вставлять бесполезно: это страница, а не команда.
 Есть два пути:
 - **Быстрый.** Скрипт `install-strata-qwen4.ps1` делает всё сам, от установки Strata до готового ярлыка запуска.
 - **Ручной.** Те же шаги по одному, разделы 1–9 ниже.
