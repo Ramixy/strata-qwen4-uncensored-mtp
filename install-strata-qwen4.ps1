@@ -37,8 +37,23 @@ function Get-HF($repo, $file, $dest) {
 
 # ---------- 0. Проверки ----------
 Step "0. Проверка системы"
-$gpu = (& nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader) 2>$null
-if (-not $gpu) { throw "Нет nvidia-smi: поставь драйвер NVIDIA (свежий, с поддержкой CUDA 13)." }
+$cards = (Get-CimInstance Win32_VideoController | ForEach-Object Name) -join ", "
+Write-Host "Видеокарты: $cards"
+$smi = @((Get-Command nvidia-smi -ErrorAction SilentlyContinue).Source,
+         "$env:SystemRoot\System32\nvidia-smi.exe",
+         "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") |
+       Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if ($cards -notmatch 'NVIDIA') {
+    Write-Host "`nНе найдена видеокарта NVIDIA (есть: $cards). Strata для этой модели работает только на NVIDIA." -ForegroundColor Red
+    Write-Host "Если NVIDIA в компьютере есть, но тут её нет - поставь драйвер: https://www.nvidia.com/drivers" -ForegroundColor Yellow
+    exit 1
+}
+if (-not $smi) {
+    Write-Host "`nВидеокарта NVIDIA есть, но драйвер не установлен или очень старый." -ForegroundColor Red
+    Write-Host "Поставь свежий драйвер (https://www.nvidia.com/drivers или NVIDIA App), перезагрузи ПК и запусти команду снова." -ForegroundColor Yellow
+    exit 1
+}
+$gpu = & $smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 Write-Host "GPU: $gpu"
 $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
 Write-Host "RAM: $ramGB GB"; if ($ramGB -lt 48) { Write-Warning "Меньше 48 ГБ ОЗУ: будет тесно, ставь контекст 32768-65536." }
