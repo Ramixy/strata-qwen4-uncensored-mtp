@@ -373,15 +373,30 @@ if ($Mtp -ne "off") {
     Step "5. MTP $Mtp (официальные веса Qwen, ~1.7 ГБ закачки)"
     $qt = if ($Mtp -eq "q4") { "q4_0" } else { "q8_0" }
     $MTPRT = Join-Path $SharedDir "mtp-rt-$Mtp"
-    if (-not (Test-Path "$MTPRT\experts.bin")) {
+    $BUILTIN = Join-Path $WorkDir "mtp-rt-builtin"
+    if (Test-Path "$MTPRT\experts.bin") { Write-Host "MTP уже есть" }
+    elseif (Test-Path "$BUILTIN\experts.bin") { $MTPRT = $BUILTIN; Write-Host "MTP (встроенный в модель) уже есть" }
+    else {
         $MTPSRC = Join-Path $SharedDir "mtp-bf16"
-        if (-not (Test-Path "$MTPSRC\mtp-$qt.gguf")) {
-            Run $PY @("$R\tools\mtp_fetch.py", "fetch", "--out", $MTPSRC, "--repo", $QWEN_REV)
-            Run $PY @("$R\tools\mtp_fetch.py", "verify", "--out", $MTPSRC)
-            Run $PY @("$R\tools\mtp_pack.py", "--src", $MTPSRC, "--experts", $qt, "--out", "$MTPSRC\mtp-$qt.gguf")
+        $okQ = Test-Path "$MTPSRC\mtp-$qt.gguf"
+        for ($try = 1; $try -le 3 -and -not $okQ; $try++) {        # fetch сам докачивает недостающее и перекачивает испорченные куски
+            Write-Host "> mtp_fetch (попытка $try из 3)" -ForegroundColor DarkGray
+            & $PY "$R\tools\mtp_fetch.py" fetch --out $MTPSRC --repo $QWEN_REV
+            & $PY "$R\tools\mtp_fetch.py" verify --out $MTPSRC
+            if ($LASTEXITCODE -eq 0) {
+                Run $PY @("$R\tools\mtp_pack.py", "--src", $MTPSRC, "--experts", $qt, "--out", "$MTPSRC\mtp-$qt.gguf"); $okQ = $true
+            } else { Write-Host "MTP-веса пришли с ошибками - докачиваю ещё раз..." -ForegroundColor Yellow; Start-Sleep 5 }
         }
-        Run $PY @("$R\tools\mtp_rt.py", "--gguf", "$MTPSRC\mtp-$qt.gguf", "--out", $MTPRT)
-    } else { Write-Host "MTP уже есть" }
+        if ($okQ) {
+            Run $PY @("$R\tools\mtp_rt.py", "--gguf", "$MTPSRC\mtp-$qt.gguf", "--out", $MTPRT)
+        } else {
+            # официальные веса Qwen не скачались (часто VPN/прокси ломает докачку кусками) - берём MTP-слой, встроенный в файл модели (без интернета)
+            Write-Host "Официальные MTP-веса Qwen не скачались целиком (часто мешает VPN или прокси). Собираю MTP из слоя, встроенного в файл модели..." -ForegroundColor Yellow
+            Run $PY @("$R\tools\mtp_qwen4_rt.py", "--gguf", $SRC, "--out", $BUILTIN)
+            $MTPRT = $BUILTIN
+        }
+    }
+    if ($MTPRT -eq $BUILTIN) { $Mtp = "q8" }                     # встроенный MTP - 8-битный: флаг --mtp-q4 к нему не нужен
 }
 
 # ================================================================ 6. Loop
