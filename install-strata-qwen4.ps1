@@ -85,7 +85,7 @@ function Get-File($url, $dest, [long]$size = 0, [string]$sha = "") {
     }
     if (-not (Test-Path $dest) -or ($size -gt 0 -and (Get-Item $dest).Length -ne $size)) {
         if ((Test-Path $dest) -and -not (Test-Path "$dest.part")) { Move-Item $dest "$dest.part" }
-        Write-Host "Скачиваю $name$(if ($size) { ' ({0:N1} ГБ)' -f ($size / 1e9) }) - обрыв не страшен, запусти скрипт снова и закачка продолжится"
+        Write-Host "Скачиваю $name$(if ($size -ge 1e9) { ' ({0:N1} ГБ)' -f ($size / 1e9) } elseif ($size) { ' ({0:N0} МБ)' -f ($size / 1e6) }) - обрыв не страшен, запусти скрипт снова и закачка продолжится"
         for ($t = 1; $t -le 20; $t++) {
             $code = Invoke-Curl $url "$dest.part" $size
             if ($code -eq 0) { break }
@@ -109,8 +109,8 @@ function Get-File($url, $dest, [long]$size = 0, [string]$sha = "") {
 # ple = тип таблицы PLE (Q4_1 Strata не читает -> скрипт без потерь переводит её в Q5_1).
 $AC = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"; $ACP = "Qwen4-35B-A3B-Uncensored"
 $MODELS = [ordered]@{
-    "AD-IQ2_XXS" = @{ repo = $AC; files = @(,@("$ACP-AD-IQ2_XXS.gguf", 23139428640, "9ace77da00c20fcd78bb4b3cb5e7d5d71b5c97566e5dbaf878fcdc6108301b1b")); ple = "Q4_0"; ram = 16; top1 = 76.8; note = "самый лёгкий, заметно глупее; не проверялся" }
-    "AD-IQ2_XS"  = @{ repo = $AC; files = @(,@("$ACP-AD-IQ2_XS.gguf",  24229947680, "ba60e8649bc513ef28d8da0b2bd9ed647cfc1dc841cf50ccd442f483f8ea6e54")); ple = "Q4_0"; ram = 24; top1 = 79.8; note = "для 24 ГБ ОЗУ; не проверялся" }
+    "AD-IQ2_XXS" = @{ repo = $AC; files = @(,@("$ACP-AD-IQ2_XXS.gguf", 23139428640, "9ace77da00c20fcd78bb4b3cb5e7d5d71b5c97566e5dbaf878fcdc6108301b1b")); ple = "Q4_0"; ram = 16; top1 = 76.8; note = "самый лёгкий, заметно глупее; идёт через llama.cpp" }
+    "AD-IQ2_XS"  = @{ repo = $AC; files = @(,@("$ACP-AD-IQ2_XS.gguf",  24229947680, "ba60e8649bc513ef28d8da0b2bd9ed647cfc1dc841cf50ccd442f483f8ea6e54")); ple = "Q4_0"; ram = 24; top1 = 79.8; note = "для 24 ГБ ОЗУ; идёт через llama.cpp" }
     "AD-IQ3_S"   = @{ repo = $AC; files = @(,@("$ACP-AD-IQ3_S.gguf",    31088349472, "1c18a64d3ed618692cd98a254294b570e67575808a6ccba82ec774bde3cb96b5")); ple = "Q4_0"; ram = 32; top1 = 86.5; note = "для 32 ГБ ОЗУ, почти как 4 бита" }
     "AD-IQ4_XS"  = @{ repo = $AC; files = @(,@("$ACP-AD-IQ4_XS.gguf",   35430220064, "b67d10ea4ec58280bf634092cd95f41dd3ae76c2cafde725998525240286f30b")); ple = "Q4_1"; ram = 48; top1 = 88.0; note = "самый быстрый при почти полном качестве; проверен: 74 ток/с на RTX 4060 8 ГБ" }
     "AD-Q4_K_M"  = @{ repo = $AC; files = @(,@("$ACP-AD-Q4_K_M.gguf",   38576714016, "3081f7e216cc65e1d07073a7df90917a175cc1d36a00b6f2aac5676d2d3ec683")); ple = "Q5_0"; ram = 48; top1 = 88.8; note = "чуть точнее IQ4_XS, но медленнее (~50 ток/с); проверен" }
@@ -160,8 +160,24 @@ $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemor
 $igpu = $vc | Where-Object { $_ -match 'Intel.*(UHD|Iris|Graphics)|AMD Radeon\(TM\) Graphics|^Radeon Graphics|AMD Radeon\(TM\) \d{3}M' -and $_ -ne $gpuName } | Select-Object -First 1
 Write-Host "GPU: $gpuName ($(if ($VK) { 'движок llama.cpp Vulkan' } elseif ($GPU -eq 'amd') { 'AMD, движок Strata ROCm/HIP' } else { 'NVIDIA, движок Strata CUDA' })), $vramGB ГБ, драйвер $driver"
 Write-Host "ОЗУ: $ramGB ГБ"
-if ($ramGB -lt 16) { Fail "Оперативной памяти $ramGB ГБ - этой модели нужно минимум 16 ГБ (лучше 48-64)." }
+if ($ramGB -lt 14) { Fail "Оперативной памяти $ramGB ГБ - этой модели нужно минимум 16 ГБ (лучше 48-64)." }
 if ($vramGB -lt 4) { Fail "Видеопамяти $vramGB ГБ - нужно минимум 4 ГБ." }
+
+# ================================================================ продолжение прошлой установки
+$STATE = "$env:LOCALAPPDATA\Strata\qwen4-installer-state.json"
+if ((Test-Path $STATE) -and -not $Model -and -not $Dir -and -not $Drive) {
+    try { $st = Get-Content $STATE -Raw | ConvertFrom-Json } catch { $st = $null }
+    if ($st -and $st.Model) {
+        Write-Host "`nНайдена прошлая установка: модель $($st.Model), MTP $($st.Mtp), Loop $($st.Loop), контекст $($st.Context), мышление $($st.Thinking), папка $($st.Base)" -ForegroundColor Cyan
+        $ans = if ($Yes) { "" } else { Read-Host "Продолжить с того места, где остановилась? (Enter = да, n = выбрать всё заново)" }
+        if ($ans -notmatch '^[nNтТ]') {
+            $Model = $st.Model; $Mtp = $st.Mtp; $Loop = $st.Loop; $Context = [int]$st.Context; $Thinking = $st.Thinking; $Dir = $st.Base
+            if ($st.Engine) { $Engine = $st.Engine; $VK = $Engine -eq "vulkan" }
+            if ($st.Source -and (Test-Path $st.Source)) { $Source = $st.Source }
+            $Port = [int]$st.Port; $resume = $true
+        }
+    }
+}
 
 # ================================================================ меню
 $rec = if ($ramGB -ge 48) { "AD-IQ4_XS" } elseif ($ramGB -ge 32) { "AD-IQ3_S" } elseif ($ramGB -ge 24) { "AD-IQ2_XS" } else { "AD-IQ2_XXS" }
@@ -179,6 +195,10 @@ $Model = $Model.ToUpper()
 if (-not $MODELS.Contains($Model)) { Fail "Неизвестная модель '$Model'. Можно: $(@($MODELS.Keys) -join ', ')" }
 $M = $MODELS[$Model]
 if ($ramGB -lt $M.ram) { Write-Warning "Для $Model желательно от $($M.ram) ГБ ОЗУ, у тебя $ramGB ГБ: будет медленнее." }
+if (-not $VK -and $Model -match 'IQ2') {     # у AD-IQ2_XXS / AD-IQ2_XS часть экспертов IQ2_XS / IQ2_XXS - для них у движка Strata нет GPU-ядер
+    Write-Host "`n$Model движок Strata не запускает (нет ядер для IQ2_XS/IQ2_XXS) - ставлю для него llama.cpp (Vulkan): работает на любой видеокарте, MTP есть." -ForegroundColor Yellow
+    $Engine = "vulkan"; $VK = $true
+}
 
 if ($VK) {
     if (-not $Mtp) {
@@ -273,7 +293,9 @@ while ($true) {
 }
 
 Write-Host "`nИтого: модель $Model, MTP $Mtp, Loop $Loop, контекст $Context, мышление $Thinking, папка $WorkDir" -ForegroundColor Green
-if (-not $Yes) { $go = Read-Host "Начинаем? (Enter = да, n = выйти)"; if ($go -match '^[nNтТ]') { exit 0 } }
+if (-not $Yes -and -not $resume) { $go = Read-Host "Начинаем? (Enter = да, n = выйти)"; if ($go -match '^[nNтТ]') { exit 0 } }
+[IO.File]::WriteAllText($STATE, ([ordered]@{ Model = $Model; Mtp = $Mtp; Loop = $Loop; Context = $Context; Thinking = $Thinking; Base = $Base; Engine = $Engine; Source = $Source; Port = $Port } | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
+Write-Host "(выбор запомнен: если установка прервётся, запусти команду снова - продолжится с незаконченного шага)" -ForegroundColor DarkGray
 
 # ================================================================ 1-2. движок
 if ($VK) {
@@ -391,12 +413,15 @@ if ($Mtp -ne "off") {
             Run $PY @("$R\tools\mtp_rt.py", "--gguf", "$MTPSRC\mtp-$qt.gguf", "--out", $MTPRT)
         } else {
             # официальные веса Qwen не скачались (часто VPN/прокси ломает докачку кусками) - берём MTP-слой, встроенный в файл модели (без интернета)
-            Write-Host "Официальные MTP-веса Qwen не скачались целиком (часто мешает VPN или прокси). Собираю MTP из слоя, встроенного в файл модели..." -ForegroundColor Yellow
-            Run $PY @("$R\tools\mtp_qwen4_rt.py", "--gguf", $SRC, "--out", $BUILTIN)
-            $MTPRT = $BUILTIN
+            Write-Host "Официальные MTP-веса Qwen не скачались по кускам (часто мешает VPN или прокси). Качаю готовый MTP Q8_0 одним файлом (2 ГБ, unsloth)..." -ForegroundColor Yellow
+            $SIDE = Join-Path $SharedDir "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+            Get-File "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" $SIDE 2006805984 "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
+            & $PY "$R\tools\mtp_qwen4_rt.py" --gguf $SIDE --out $BUILTIN
+            if ($LASTEXITCODE -eq 0 -and (Test-Path "$BUILTIN\experts.bin")) { $MTPRT = $BUILTIN }
+            else { Write-Warning "MTP собрать не удалось - ставлю без него (модель будет работать, но медленнее). Пришли скриншот, если хочешь MTP."; $MTPRT = $null; $Mtp = "off" }
         }
     }
-    if ($MTPRT -eq $BUILTIN) { $Mtp = "q8" }                     # встроенный MTP - 8-битный: флаг --mtp-q4 к нему не нужен
+    if ($MTPRT -and $MTPRT -eq $BUILTIN) { $Mtp = "q8" }                     # встроенный MTP - 8-битный: флаг --mtp-q4 к нему не нужен
 }
 
 # ================================================================ 6. Loop
