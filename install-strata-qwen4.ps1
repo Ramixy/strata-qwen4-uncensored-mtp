@@ -1,19 +1,30 @@
 ﻿# install-strata-qwen4.ps1
-# Strata + Qwen4-35B-A3B Uncensored + MTP: установка на любой ПК с видеокартой NVIDIA (Windows).
-# Запуск одной строкой (PowerShell или cmd):
+# Strata + Qwen4-35B-A3B Uncensored (AtomicChat / OpenUncensored) + MTP + Loop: установка в одну команду на любой ПК с NVIDIA (Windows).
 #   powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Ramixy/strata-qwen4-uncensored-mtp/main/install-strata-qwen4.ps1 -OutFile ~\install-strata-qwen4.ps1; & ~\install-strata-qwen4.ps1"
-# Скрипт можно запускать повторно: готовые шаги он пропускает.
+# Скрипт спрашивает: квант модели, MTP, Loop, контекст, мышление, диск. Enter везде = рекомендованное для этого ПК.
+# Можно запускать повторно (другой квант, включить Loop и т.п.): готовые шаги пропускаются, закачки докачиваются.
 
 param(
-    [string]$Quant   = "",   # Q4_K_M | IQ4_XS | IQ3_XXS | IQ2_M   (пусто = спросить, по умолчанию подбирается под ПК)
-    [int]   $Context = 0,    # 0 = подобрать под ОЗУ; иначе 32768 / 65536 / 131072 / 262144
-    [string]$Drive   = "",   # диск для моделей, например D:  (пусто = D:, если хватает места, иначе C:)
-    [int]   $Port    = 8080,
-    [switch]$Yes             # не задавать вопросов, брать рекомендованное
+    [Alias("Quant")]
+    [string]$Model    = "",   # AD-IQ2_XXS | AD-IQ2_XS | AD-IQ3_S | AD-IQ4_XS | AD-Q4_K_M | AD-Q5_K_M | AD-Q6_K | Q8_0 | OU-Q4_K_M
+    [string]$Mtp      = "",   # q4 | q8 | off
+    [string]$Loop     = "",   # on | off
+    [string]$Thinking = "",   # off | on
+    [int]   $Context  = 0,    # 32768 | 65536 | 131072 | 262144
+    [string]$Drive    = "",   # например D:
+    [string]$Source   = "",   # путь к уже скачанному .gguf (шард 1), чтобы не качать заново
+    [int]   $Port     = 8080,
+    [switch]$Yes              # без вопросов: всё рекомендованное
 )
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 $env:PYTHONUTF8 = "1"
 $FEED = "https://github.com/Niko1221/Strata/releases/latest/download"
+$RAW  = "https://raw.githubusercontent.com/Ramixy/strata-qwen4-uncensored-mtp/main"
+$QWEN_REV = "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/849378c8db0d4537b7c6731738147378729d8920/"
+$LOOP_URL = "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-Loop.safetensors"
+$LOOP_SHA = "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"
+$LOOP_SIZE = 147355424
 
 function Step($t) { Write-Host "`n=== $t ===" -ForegroundColor Cyan }
 function Fail($t) { Write-Host "`n$t" -ForegroundColor Red; if (-not $Yes) { Read-Host "Нажми Enter, чтобы закрыть" | Out-Null }; exit 1 }
@@ -22,77 +33,150 @@ function Run($exe, [string[]]$a) {
     & $exe @a
     if ($LASTEXITCODE -ne 0) { Fail "Шаг завершился с ошибкой (код $LASTEXITCODE). Пришли скриншот этого окна." }
 }
-function Get-HF($repo, $file, $dest) {
-    if (Test-Path $dest) { Write-Host "уже скачан: $dest"; return }
-    $url = "https://huggingface.co/$repo/resolve/main/$file"
-    Write-Host "Скачиваю $file (докачивается после обрыва; можно закрыть и запустить скрипт снова)..."
-    & curl.exe -L --fail --retry 10 --retry-delay 5 -C - -o "$dest.part" $url
-    if ($LASTEXITCODE -ne 0) { Fail "Не удалось скачать $url. Проверь интернет и запусти скрипт снова: закачка продолжится." }
-    Move-Item "$dest.part" $dest
+function Menu($title, $items, $default) {
+    # $items: упорядоченный словарь ключ -> текст; возвращает ключ
+    $keys = @($items.Keys)
+    Write-Host "`n$title" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $keys.Count; $i++) {
+        $mark = if ($keys[$i] -eq $default) { "  <- рекомендую" } else { "" }
+        Write-Host ("  {0}) {1}{2}" -f ($i + 1), $items[$keys[$i]], $mark) -ForegroundColor $(if ($mark) { "Green" } else { "Gray" })
+    }
+    if ($Yes) { return $default }
+    $ans = Read-Host "Номер (Enter = $([array]::IndexOf($keys, $default) + 1))"
+    if ($ans -match '^\d+$' -and [int]$ans -ge 1 -and [int]$ans -le $keys.Count) { return $keys[[int]$ans - 1] }
+    return $default
+}
+function Get-File($url, $dest, [long]$size = 0, [string]$sha = "") {
+    $ok = "$dest.ok"
+    if ((Test-Path $dest) -and (Test-Path $ok)) { Write-Host "уже есть: $(Split-Path $dest -Leaf)"; return }
+    $name = Split-Path $dest -Leaf
+    $dl = Join-Path ([Environment]::GetFolderPath('UserProfile')) "Downloads\$name"     # скачал браузером - заберём из Загрузок
+    if (-not (Test-Path $dest) -and (Test-Path $dl) -and ($size -eq 0 -or (Get-Item $dl).Length -eq $size)) {
+        Write-Host "нашёл в Загрузках, переношу: $name"; Move-Item $dl $dest
+    }
+    if (-not (Test-Path $dest) -or ($size -gt 0 -and (Get-Item $dest).Length -ne $size)) {
+        if ((Test-Path $dest) -and -not (Test-Path "$dest.part")) { Move-Item $dest "$dest.part" }
+        Write-Host "Скачиваю $name$(if ($size) { ' ({0:N1} ГБ)' -f ($size / 1e9) }) - обрыв не страшен, запусти скрипт снова и закачка продолжится"
+        for ($t = 1; $t -le 20; $t++) {
+            & curl.exe -L --fail --retry 10 --retry-delay 5 -C - -o "$dest.part" $url
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($LASTEXITCODE -eq 33 -or $LASTEXITCODE -eq 22) { break }    # уже докачано / сервер не отдаёт диапазон
+            Write-Host "обрыв (код $LASTEXITCODE), продолжаю... ($t/20)" -ForegroundColor Yellow; Start-Sleep 5
+        }
+        if (-not (Test-Path "$dest.part")) { Fail "Не удалось скачать $url. Проверь интернет и запусти скрипт снова." }
+        Move-Item "$dest.part" $dest -Force
+    }
+    if ($size -gt 0 -and (Get-Item $dest).Length -ne $size) { Fail "Файл $name скачан не полностью. Запусти скрипт снова." }
+    if ($sha) {
+        Write-Host "Проверяю контрольную сумму $name (1-3 минуты)..."
+        $got = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
+        if ($got -ne $sha) { Remove-Item $dest -Force; Fail "Файл $name повреждён (sha256 не совпал) и удалён. Запусти скрипт снова." }
+    }
+    Set-Content $ok "ok"
 }
 
-# ---------------------------------------------------------------- кванты
-# Все - одна и та же модель OpenUncensored Qwen4-35B-A3B Uncensored. Размер файла включает таблицу PLE (~11 ГБ),
-# которая читается с диска; в ОЗУ нужна в основном остальная часть ("ствол").
-$QUANTS = [ordered]@{
-    "Q4_K_M"  = @{ repo = "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF";          file = "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf";                gb = 33.5; ram = 48; note = "лучшее качество; проверено" }
-    "IQ4_XS"  = @{ repo = "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF"; file = "OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ4_XS.gguf";  gb = 30.0; ram = 32; note = "почти как Q4, меньше и быстрее" }
-    "IQ3_XXS" = @{ repo = "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF"; file = "OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ3_XXS.gguf"; gb = 26.0; ram = 24; note = "для слабых ПК, качество чуть ниже" }
-    "IQ2_M"   = @{ repo = "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF"; file = "OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ2_M.gguf";   gb = 23.8; ram = 16; note = "экспериментально: заметно глупее, Strata его не проверяла" }
+# ================================================================ модели
+# AtomicChat: файлы "AD" сделаны их собственным квантованием; top1/KLD - их же замеры против BF16 (больше top1 = ближе к оригиналу).
+# ple = тип таблицы PLE (Q4_1 Strata не читает -> скрипт без потерь переводит её в Q5_1).
+$AC = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"; $ACP = "Qwen4-35B-A3B-Uncensored"
+$MODELS = [ordered]@{
+    "AD-IQ2_XXS" = @{ repo = $AC; files = @(,@("$ACP-AD-IQ2_XXS.gguf", 23143640096, "9ace77da00c20fcd78bb4b3cb5e7d5d71b5c97566e5dbaf878fcdc6108301b1b")); ple = "Q4_0"; ram = 16; top1 = 76.8; note = "самый лёгкий, заметно глупее; не проверялся" }
+    "AD-IQ2_XS"  = @{ repo = $AC; files = @(,@("$ACP-AD-IQ2_XS.gguf",  24232929312, "ba60e8649bc513ef28d8da0b2bd9ed647cfc1dc841cf50ccd442f483f8ea6e54")); ple = "Q4_0"; ram = 24; top1 = 79.8; note = "для 24 ГБ ОЗУ; не проверялся" }
+    "AD-IQ3_S"   = @{ repo = $AC; files = @(,@("$ACP-AD-IQ3_S.gguf",    31091431456, "1c18a64d3ed618692cd98a254294b570e67575808a6ccba82ec774bde3cb96b5")); ple = "Q4_0"; ram = 32; top1 = 86.5; note = "для 32 ГБ ОЗУ, почти как 4 бита" }
+    "AD-IQ4_XS"  = @{ repo = $AC; files = @(,@("$ACP-AD-IQ4_XS.gguf",   35430220064, "b67d10ea4ec58280bf634092cd95f41dd3ae76c2cafde725998525240286f30b")); ple = "Q4_1"; ram = 48; top1 = 88.0; note = "самый быстрый при почти полном качестве; проверен: 74 ток/с на RTX 4060 8 ГБ" }
+    "AD-Q4_K_M"  = @{ repo = $AC; files = @(,@("$ACP-AD-Q4_K_M.gguf",   38576714016, "3081f7e216cc65e1d07073a7df90917a175cc1d36a00b6f2aac5676d2d3ec683")); ple = "Q5_0"; ram = 48; top1 = 88.8; note = "чуть точнее IQ4_XS, но медленнее (~50 ток/с); проверен" }
+    "AD-Q5_K_M"  = @{ repo = $AC; files = @(,@("$ACP-AD-Q5_K_M.gguf",   43648165152, "670b00a7c5c21cba17dbc4c19433ef99078ee30d9a67d9a31389e79e512d5e63")); ple = "Q5_1"; ram = 64; top1 = 89.7; note = "для 64 ГБ ОЗУ и 12+ ГБ VRAM" }
+    "AD-Q6_K"    = @{ repo = $AC; files = @(@("$ACP-AD-Q6_K-00001-of-00002.gguf", 44791266816, "0de606d6c622fb7ebc0b4e74eb2c399a9906a186cf9937c1cdd440a0b19d5a25"), @("$ACP-AD-Q6_K-00002-of-00002.gguf", 9350910976, "b0506541f9047ddbf5ab21ee180814ddbe436e052317e28b19ec96930757e5de")); ple = "Q8_0"; ram = 96; top1 = 0; note = "2 файла, для 96+ ГБ ОЗУ; не проверялся" }
+    "Q8_0"       = @{ repo = $AC; files = @(@("$ACP-Q8_0-00001-of-00002.gguf",    44911526656, "bd743b3b5e435820f241c6e7cfe049d4e0af2f297e3051c02c1ffb7fa442def3"), @("$ACP-Q8_0-00002-of-00002.gguf",    15081705184, "09fdad04ff92f07e5acac8cdf9824e214c79d14ec5c2467419ee0df0cc12cfb8")); ple = "Q8_0"; ram = 128; top1 = 0; note = "2 файла, почти без потерь, для 128 ГБ ОЗУ; не проверялся" }
+    "OU-Q4_K_M"  = @{ repo = "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF"; files = @(,@("Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf", 36007915296, "15de1f950864ffa55ab2dcfe1da06addb69cff87e83538afed2165024d329e05")); ple = "Q4_K"; ram = 48; top1 = 0; note = "прошлая модель (OpenUncensored), в тестах так же умна, 62 ток/с" }
 }
+$PLE_GB = @{ "Q4_0" = 11.5; "Q4_1" = 12.8; "Q5_0" = 14.1; "Q5_1" = 15.4; "Q8_0" = 21.8; "Q4_K" = 11.5 }
 
-# ---------------------------------------------------------------- 0. проверка ПК
+# ================================================================ 0. проверка ПК
 Step "0. Проверка компьютера"
-$cards = (Get-CimInstance Win32_VideoController | ForEach-Object Name) -join ", "
-Write-Host "Видеокарты: $cards"
-if ($cards -notmatch 'NVIDIA') { Fail "Не найдена видеокарта NVIDIA (есть: $cards). Эта сборка работает только на NVIDIA.`nЕсли NVIDIA стоит, но её нет в списке - поставь драйвер: https://www.nvidia.com/drivers" }
+$vc = @(Get-CimInstance Win32_VideoController | ForEach-Object Name)
+Write-Host "Видеокарты: $($vc -join ', ')"
+if (($vc -join ' ') -notmatch 'NVIDIA') { Fail "Не найдена видеокарта NVIDIA. Эта сборка работает только на NVIDIA.`nЕсли NVIDIA стоит, но её нет в списке - поставь драйвер: https://www.nvidia.com/drivers" }
 $smi = @((Get-Command nvidia-smi -ErrorAction SilentlyContinue).Source, "$env:SystemRoot\System32\nvidia-smi.exe",
          "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 if (-not $smi) { Fail "Видеокарта NVIDIA есть, но драйвер не установлен или очень старый.`nПоставь свежий драйвер (https://www.nvidia.com/drivers или NVIDIA App), перезагрузи ПК и запусти команду снова." }
 $g = (& $smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits | Select-Object -First 1).Split(',') | ForEach-Object Trim
 $gpuName = $g[0]; $vramGB = [math]::Round([double]$g[1] / 1024, 1); $driver = $g[2]
 $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+$igpu = $vc | Where-Object { $_ -match 'Intel.*(UHD|Iris|Graphics)|AMD Radeon\(TM\) Graphics|Radeon Graphics' } | Select-Object -First 1
 Write-Host "GPU: $gpuName, $vramGB ГБ, драйвер $driver"
 Write-Host "ОЗУ: $ramGB ГБ"
-if ($ramGB -lt 16) { Fail "Оперативной памяти $ramGB ГБ - этой модели нужно минимум 16 ГБ (лучше 32-64)." }
+if ($ramGB -lt 16) { Fail "Оперативной памяти $ramGB ГБ - этой модели нужно минимум 16 ГБ (лучше 48-64)." }
 if ($vramGB -lt 4) { Fail "Видеопамяти $vramGB ГБ - нужно минимум 4 ГБ." }
 
-# ---------------------------------------------------------------- выбор кванта
-$rec = if ($ramGB -ge 48) { "Q4_K_M" } elseif ($ramGB -ge 32) { "IQ4_XS" } elseif ($ramGB -ge 24) { "IQ3_XXS" } else { "IQ2_M" }
-if (-not $Quant) {
-    Write-Host "`nКакой квант ставить (меньше - быстрее и легче, но глупее):" -ForegroundColor Cyan
-    $i = 1; $keys = @($QUANTS.Keys)
-    foreach ($k in $keys) {
-        $q = $QUANTS[$k]; $mark = if ($k -eq $rec) { "  <- рекомендую для этого ПК" } else { "" }
-        Write-Host ("  {0}) {1,-8} {2,5} ГБ, ОЗУ от {3} ГБ - {4}{5}" -f $i, $k, $q.gb, $q.ram, $q.note, $mark); $i++
+# ================================================================ меню
+$rec = if ($ramGB -ge 48) { "AD-IQ4_XS" } elseif ($ramGB -ge 32) { "AD-IQ3_S" } elseif ($ramGB -ge 24) { "AD-IQ2_XS" } else { "AD-IQ2_XXS" }
+if (-not $Model) {
+    $items = [ordered]@{}
+    foreach ($k in $MODELS.Keys) {
+        $m = $MODELS[$k]; $gb = (($m.files | ForEach-Object { $_[1] }) | Measure-Object -Sum).Sum / 1e9
+        $sz = "{0,5:N1} ГБ" -f $gb
+        $q = if ($m.top1) { ", точность {0}%" -f $m.top1 } else { "" }
+        $items[$k] = "{0,-10} {1}, ОЗУ от {2} ГБ{3} - {4}" -f $k, $sz, $m.ram, $q, $m.note
     }
-    if ($Yes) { $Quant = $rec } else {
-        $ans = Read-Host "Номер (Enter = $rec)"
-        $Quant = if ($ans -match '^\d+$' -and [int]$ans -ge 1 -and [int]$ans -le $keys.Count) { $keys[[int]$ans - 1] } else { $rec }
-    }
+    $Model = Menu "Модель / квант (меньше = легче и быстрее, но глупее; точность - совпадение с оригиналом BF16):" $items $rec
 }
-$Quant = $Quant.ToUpper()
-if (-not $QUANTS.Contains($Quant)) { Fail "Неизвестный квант '$Quant'. Можно: $(@($QUANTS.Keys) -join ', ')" }
-$Q = $QUANTS[$Quant]
-if ($ramGB -lt $Q.ram) { Write-Warning "Для $Quant желательно от $($Q.ram) ГБ ОЗУ, у тебя $ramGB ГБ: будет работать медленно." }
-if ($Context -le 0) { $Context = if ($ramGB -ge 48) { 131072 } elseif ($ramGB -ge 32) { 65536 } else { 32768 } }
-Write-Host "Квант: $Quant, контекст: $Context" -ForegroundColor Green
+$Model = $Model.ToUpper()
+if (-not $MODELS.Contains($Model)) { Fail "Неизвестная модель '$Model'. Можно: $(@($MODELS.Keys) -join ', ')" }
+$M = $MODELS[$Model]
+if ($ramGB -lt $M.ram) { Write-Warning "Для $Model желательно от $($M.ram) ГБ ОЗУ, у тебя $ramGB ГБ: будет медленнее." }
 
-# ---------------------------------------------------------------- диск
-$needGB = [math]::Ceiling($Q.gb * 1.75 + 6)   # исходник + ствол + pack + MTP
+$mtpRec = if ($vramGB -le 12.5) { "q4" } else { "q8" }
+if (-not $Mtp) {
+    $Mtp = Menu "MTP (ускоритель: модель угадывает несколько слов вперёд, +40-60% скорости, ответы те же):" ([ordered]@{
+        "q4"  = "MTP 4 бита  (~0.5 ГБ VRAM) - больше места экспертам, лучше для карт до 12 ГБ"
+        "q8"  = "MTP 8 бит   (~0.9 ГБ VRAM) - чуть больше угаданных слов, для карт 16+ ГБ"
+        "off" = "без MTP     - медленнее, только если с MTP что-то не так" }) $mtpRec
+}
+$Mtp = $Mtp.ToLower(); if ($Mtp -notin "q4", "q8", "off") { Fail "-Mtp: q4, q8 или off" }
+
+if (-not $Loop) {
+    $Loop = Menu "Loop (адаптер Strata: модель 'думает' каждое слово дважды - ответы чуть умнее, скорость ~30-40% ниже, MTP в этом режиме выключен):" ([ordered]@{
+        "off" = "не ставить"
+        "on"  = "поставить (147 МБ) - появится второй ярлык 'Qwen4 Uncensored LOOP', переключаться можно в любой момент" }) "off"
+}
+$Loop = $Loop.ToLower(); if ($Loop -notin "on", "off") { Fail "-Loop: on или off" }
+
+if ($Context -le 0) {
+    $ctxRec = if ($ramGB -ge 32) { 262144 } else { 131072 }
+    $Context = [int](Menu "Контекст (сколько текста модель держит в голове; память под него растёт по мере надобности):" ([ordered]@{
+        "32768" = "32K"; "65536" = "64K"; "131072" = "128K"; "262144" = "256K (максимум)" }) "$ctxRec")
+}
+if (-not $Thinking) {
+    $Thinking = Menu "Мышление (thinking) в обычном режиме:" ([ordered]@{
+        "off" = "выкл - отвечает сразу, быстро"
+        "on"  = "вкл - сначала рассуждает (умнее на задачах, но дольше)" }) "off"
+}
+$Thinking = $Thinking.ToLower(); if ($Thinking -notin "on", "off") { Fail "-Thinking: on или off" }
+
+# ================================================================ диск
+$srcGB  = (($M.files | ForEach-Object { $_[1] }) | Measure-Object -Sum).Sum / 1e9
+$trunkGB = $srcGB - $PLE_GB[$M.ple]
+$needGB = [math]::Ceiling($srcGB + $trunkGB + 4 + $(if ($M.ple -eq "Q4_1") { 15.4 } else { 0 }))
+if ($Source) { $needGB = [math]::Ceiling($needGB - $srcGB) }
 if (-not $Drive) {
+    $best = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 -and $_.Root -match '^[A-Z]:\\$' } | Sort-Object Free -Descending | Select-Object -First 1
     $d = Get-PSDrive D -ErrorAction SilentlyContinue
-    $Drive = if ($d -and $d.Free -gt ($needGB * 1GB)) { "D:" } else { "C:" }
+    $Drive = if ($d -and $d.Free -gt ($needGB * 1GB)) { "D:" } else { $best.Name + ":" }
 }
 $Drive = $Drive.TrimEnd('\').TrimEnd(':') + ":"
 $free = [math]::Round((Get-PSDrive $Drive.TrimEnd(':')).Free / 1GB)
-Write-Host "Диск $Drive : свободно $free ГБ, нужно ~$needGB ГБ"
-if ($free -lt $needGB) { Fail "Не хватает места на $Drive. Освободи место или запусти с другим диском:  ... -Drive E:" }
-$ModelsDir = "$Drive\ModelsQwen\$($Q.repo -replace '/', '\')"
-$WorkDir   = "$Drive\ModelsStrata\qwen4-uncensored-$($Quant.ToLower())"
-New-Item -ItemType Directory -Force $ModelsDir, $WorkDir | Out-Null
+Write-Host "`nДиск $Drive : свободно $free ГБ, нужно ~$needGB ГБ"
+if ($free -lt $needGB) { Fail "Не хватает места на $Drive. Освободи место или укажи другой диск:  ... -Drive E:" }
+$ModelsDir = "$Drive\ModelsQwen\$($M.repo -replace '/', '\')"
+$WorkDir   = "$Drive\ModelsStrata\qwen4-uncensored-$($Model.ToLower())"
+$SharedDir = "$Drive\ModelsStrata\qwen4-shared"
+New-Item -ItemType Directory -Force $ModelsDir, $WorkDir, $SharedDir | Out-Null
 
-# ---------------------------------------------------------------- 1. Strata Terminal
+Write-Host "`nИтого: модель $Model, MTP $Mtp, Loop $Loop, контекст $Context, мышление $Thinking, папка $WorkDir" -ForegroundColor Green
+if (-not $Yes) { $go = Read-Host "Начинаем? (Enter = да, n = выйти)"; if ($go -match '^[nNтТ]') { exit 0 } }
+
+# ================================================================ 1. Strata Terminal
 Step "1. Strata Terminal"
 $R = "$env:LOCALAPPDATA\Strata\terminal\current"
 if (-not (Test-Path "$R\python\python.exe")) {
@@ -103,9 +187,8 @@ $PY = "$R\python\python.exe"
 if (-not (Test-Path $PY)) { Fail "Strata Terminal не установился (нет $PY). Пришли скриншот." }
 Write-Host "Strata: $R"
 
-# ---------------------------------------------------------------- 2. движок
+# ================================================================ 2. движок
 Step "2. Движок Strata под эту видеокарту"
-# Strata сама выбирает сборку под карту: CUDA 13 для новых, CUDA 12 для старых (GTX 10xx), и проверяет подпись.
 $ensure = "import sys; sys.path.insert(0, r'$R'); from strata_control import shape_engine as s; p = s.ensure('q4_lite', '$FEED'); print('ENGINE=' + str(p or ''))"
 Push-Location $R
 $out = & $PY -c $ensure 2>&1 | ForEach-Object { "$_" }
@@ -119,111 +202,172 @@ if (-not $ENGINE -or -not (Test-Path $ENGINE)) {
 $ENGDIR = Split-Path $ENGINE
 Write-Host "Движок: $ENGINE" -ForegroundColor Green
 
-# ---------------------------------------------------------------- 3. модель
-Step "3. Скачивание модели $Quant (~$($Q.gb) ГБ)"
-$SRC = Join-Path $ModelsDir $Q.file
-Get-HF $Q.repo $Q.file $SRC
+# ================================================================ 3. модель
+Step ("3. Модель {0} (~{1:N1} ГБ)" -f $Model, $srcGB)
+if ($Source) {
+    if (-not (Test-Path $Source)) { Fail "Нет файла $Source" }
+    $SRC = (Resolve-Path $Source).Path; Write-Host "беру готовый файл: $SRC"
+} else {
+    foreach ($f in $M.files) {
+        Get-File "https://huggingface.co/$($M.repo)/resolve/main/$($f[0])" (Join-Path $ModelsDir $f[0]) $f[1] $f[2]
+    }
+    $SRC = Join-Path $ModelsDir $M.files[0][0]      # шард 1: в нём таблица PLE, остальные шарды Strata находит рядом
+}
 
-# ---------------------------------------------------------------- 4. ствол
-Step "4. Отделяю 40 слоёв модели"
+# ================================================================ 4. ствол + pack
+Step "4. Готовлю модель для Strata (ствол из 40 слоёв + pack) - 5-15 минут"
 $TRUNK = Join-Path $WorkDir "trunk40.gguf"
 if (-not (Test-Path $TRUNK)) {
     Run $PY @("$R\tools\qwen4_split_gguf.py", "--gguf", $SRC, "--out", "$TRUNK.part")
     Move-Item "$TRUNK.part" $TRUNK
-} else { Write-Host "уже есть" }
-
-# ---------------------------------------------------------------- 5. pack
-Step "5. Pack (плотные веса и токенизатор)"
+} else { Write-Host "ствол уже есть" }
 $PACK = Join-Path $WorkDir "pack"
 if (-not (Test-Path "$PACK\tokenizer\vocab.json")) {
     if (Test-Path $PACK) { Remove-Item $PACK -Recurse -Force }
     Run $PY @("$R\tools\iq_pack.py", "--gguf", $TRUNK, "--out", $PACK, "--compat-bf16")
-} else { Write-Host "уже есть" }
+} else { Write-Host "pack уже есть" }
 
-# ---------------------------------------------------------------- 6. MTP
-Step "6. MTP (ускоритель, ~1.7 ГБ)"
-$MTPRT = Join-Path $WorkDir "mtp-rt"
-if (-not (Test-Path "$MTPRT\experts.bin")) {
-    $MTPSRC = Join-Path $WorkDir "mtp-bf16"
-    $QREPO = "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/849378c8db0d4537b7c6731738147378729d8920/"
-    Run $PY @("$R\tools\mtp_fetch.py", "fetch", "--out", $MTPSRC, "--repo", $QREPO)
-    Run $PY @("$R\tools\mtp_fetch.py", "verify", "--out", $MTPSRC)
-    Run $PY @("$R\tools\mtp_pack.py", "--src", $MTPSRC, "--experts", "q8_0", "--out", "$MTPSRC\mtp-q8_0.gguf")
-    Run $PY @("$R\tools\mtp_rt.py", "--gguf", "$MTPSRC\mtp-q8_0.gguf", "--out", $MTPRT)
-    Remove-Item "$MTPSRC\tensors" -Recurse -Force -ErrorAction SilentlyContinue   # 1.7 ГБ промежуточных файлов
-} else { Write-Host "уже есть" }
-
-# ---------------------------------------------------------------- 7. конфиг
-Step "7. Конфиг под эту видеокарту"
-$PROFILE_BIN = Join-Path $WorkDir "expert-profile.bin"
-$profileFlag = if (Test-Path $PROFILE_BIN) { "--expert-profile" } else { "--expert-profile-save" }
-$reserve = if ($vramGB -le 4.5) { 512 } elseif ($vramGB -le 8.5) { 1024 } else { 1536 }
-$prefill = if ($vramGB -le 6) { 1024 } elseif ($vramGB -le 8.5) { 4096 } else { "auto" }
-$spec    = if ($vramGB -le 6) { 3 } else { 4 }
-$a = @(
-    "--pack", $PACK, "--native", $TRUNK, "--native-dense-gguf", $TRUNK, "--ple-gguf", $SRC,
-    $profileFlag, $PROFILE_BIN, "--expert-cache", "auto", "--prefill", "$prefill",
-    "--vram-reserve-mib", "$reserve", "--kv", "k8v4", "--max-context", "$Context",
-    "--mtp", $MTPRT, "--spec", "$spec", "--spec-min-p", "0.5"
-)
-if ($Context -gt 20480) { $a += @("--kv-resident", "20480", "--kv-grow") }
-$cfgPath = Join-Path $WorkDir "strata-run.json"
-$cfg = [ordered]@{
-    exe = $ENGINE; args = $a; cwd = $R; tokenizer = "$PACK\tokenizer"
-    model_name = "qwen4-35b-a3b-uncensored-$($Quant.ToLower())"; arch = "qwen4exp_q4_lite"
-    log = (Join-Path $WorkDir "engine.log"); lib_dirs = @($ENGDIR)
-    port = $Port; host = "127.0.0.1"; effort = "off"; thinking = "off"; open_browser = $false
+# таблица PLE: Q4_1 (AD-IQ4_XS) Strata не читает -> без потерь в Q5_1
+$PLE = $SRC
+if ($M.ple -eq "Q4_1") {
+    $PLE = Join-Path $WorkDir "ple-q5_1.gguf"
+    if (-not (Test-Path "$PLE.ok")) {
+        $tool = Join-Path $WorkDir "ple_to_q5_1.py"
+        Invoke-WebRequest "$RAW/tools/ple_to_q5_1.py" -OutFile $tool -UseBasicParsing
+        Run $PY @($tool, "--gguf", $SRC, "--out", "$PLE.part")
+        Move-Item "$PLE.part" $PLE -Force; Set-Content "$PLE.ok" "ok"
+    } else { Write-Host "PLE Q5_1 уже есть" }
 }
-[IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
-Write-Host "Записан $cfgPath  (резерв VRAM $reserve МБ, prefill $prefill, spec $spec, $profileFlag)"
 
-# ---------------------------------------------------------------- 8. ярлыки
+# ================================================================ 5. MTP
+$MTPRT = $null
+if ($Mtp -ne "off") {
+    Step "5. MTP $Mtp (официальные веса Qwen, ~1.7 ГБ закачки)"
+    $qt = if ($Mtp -eq "q4") { "q4_0" } else { "q8_0" }
+    $MTPRT = Join-Path $SharedDir "mtp-rt-$Mtp"
+    if (-not (Test-Path "$MTPRT\experts.bin")) {
+        $MTPSRC = Join-Path $SharedDir "mtp-bf16"
+        if (-not (Test-Path "$MTPSRC\mtp-$qt.gguf")) {
+            Run $PY @("$R\tools\mtp_fetch.py", "fetch", "--out", $MTPSRC, "--repo", $QWEN_REV)
+            Run $PY @("$R\tools\mtp_fetch.py", "verify", "--out", $MTPSRC)
+            Run $PY @("$R\tools\mtp_pack.py", "--src", $MTPSRC, "--experts", $qt, "--out", "$MTPSRC\mtp-$qt.gguf")
+        }
+        Run $PY @("$R\tools\mtp_rt.py", "--gguf", "$MTPSRC\mtp-$qt.gguf", "--out", $MTPRT)
+    } else { Write-Host "MTP уже есть" }
+}
+
+# ================================================================ 6. Loop
+$LOOPF = $null
+if ($Loop -eq "on") {
+    Step "6. Loop-адаптер Strata (147 МБ)"
+    $LOOPF = Join-Path $SharedDir "Qwen4-35B-A3B-Loop.safetensors"
+    Get-File $LOOP_URL $LOOPF $LOOP_SIZE $LOOP_SHA
+}
+
+# ================================================================ 7. конфиги
+Step "7. Конфиги под эту видеокарту"
+$PROF = Join-Path $WorkDir "expert-profile.bin"
+if (-not (Test-Path $PROF)) {      # стартовый профиль экспертов (какие эксперты нужны чаще); дальше сервер доучивает его сам
+    try { Invoke-WebRequest "$RAW/profiles/expert-profile-qwen4-40x256.bin" -OutFile $PROF -UseBasicParsing } catch { Write-Host "стартовый профиль не скачался - сервер наберёт свой" }
+}
+$reserve = if ($vramGB -le 8.5) { 512 } elseif ($vramGB -le 12.5) { 768 } else { 1024 }
+$prefill = if ($vramGB -le 6) { 1024 } else { 4096 }
+$spec    = if ($vramGB -le 6) { 3 } else { 4 }
+
+function Write-Cfg($path, [bool]$withLoop) {
+    $a = @("--pack", $PACK, "--native", $TRUNK, "--native-dense-gguf", $TRUNK, "--ple-gguf", $PLE)
+    if (Test-Path $PROF) { $a += @("--expert-profile", $PROF) }
+    $a += @("--expert-cache", "auto", "--prefill", "$prefill", "--vram-reserve-mib", "$reserve", "--kv", "k8v4", "--max-context", "$Context")
+    if ($MTPRT -and -not $withLoop) {
+        $a += @("--mtp", $MTPRT, "--spec", "$spec", "--spec-min-p", "0.5")
+        if ($Mtp -eq "q4") { $a += @("--mtp-q4", "proj") }
+    } else { $a += @("--spec", "2") }
+    if ($Context -gt 20480) { $a += @("--kv-resident", "20480", "--kv-grow") }
+    $c = [ordered]@{
+        exe = $ENGINE; args = $a; cwd = $R; tokenizer = "$PACK\tokenizer"
+        model_name = "qwen4-35b-a3b-ud-q4_k_xl"; arch = "qwen4exp_q4_lite"     # это имя Strata знает: так включаются её правила для Qwen4 (MTP, Loop)
+        log = (Join-Path $WorkDir $(if ($withLoop) { "engine-loop.log" } else { "engine.log" })); lib_dirs = @($ENGDIR)
+        port = $Port; host = "127.0.0.1"; open_browser = $false
+        effort = $(if ($withLoop) { "low" } elseif ($Thinking -eq "on") { "medium" } else { "off" })
+        thinking = $(if ($withLoop -or $Thinking -eq "on") { "on" } else { "off" })
+        expert_profile_save = (Join-Path $WorkDir "expert-profile-learned.bin"); expert_profile_save_every = 10
+    }
+    if ($withLoop) { $c["qwen4_loop"] = $LOOPF; $c["loop_direct_t1"] = $true }   # сервер сам добавит --loop-adapter / --loop-passes 2 / --loop-coda
+    [IO.File]::WriteAllText($path, ($c | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+    Write-Host "записан $path"
+}
+Write-Cfg (Join-Path $WorkDir "strata-run.json") $false
+if ($LOOPF) { Write-Cfg (Join-Path $WorkDir "strata-run-loop.json") $true }
+Write-Host "резерв VRAM $reserve МБ, prefill $prefill, spec $spec, kv k8v4"
+
+# ================================================================ 8. запуск и ярлыки
 Step "8. Ярлыки запуска"
+$starter = @'
+# Запуск Qwen4 Uncensored. -Loop = режим Loop. Сначала закрывает уже запущенную копию этой модели (любой режим).
+param([switch]$Loop)
+$W = Split-Path -Parent $MyInvocation.MyCommand.Path
+$cfg = if ($Loop) { "$W\strata-run-loop.json" } else { "$W\strata-run.json" }
+Get-CimInstance Win32_Process | Where-Object { $_.Name -in 'python.exe', 'strata.exe' -and $_.CommandLine -and $_.CommandLine.Contains($W) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+$Host.UI.RawUI.WindowTitle = "Qwen4 Uncensored $(if ($Loop) { 'LOOP' } else { 'MTP' }) - закрой окно, чтобы выключить"
+$env:PYTHONUTF8 = "1"
+Set-Location "__R__"
+& "__R__\python\python.exe" "serve\server.py" --engine strata --config $cfg --port __PORT__
+if ($LASTEXITCODE) { Read-Host "Сервер остановился с ошибкой. Enter - закрыть" }
+'@
+$starter = $starter.Replace("__R__", $R).Replace("__PORT__", "$Port")
+[IO.File]::WriteAllText((Join-Path $WorkDir "start-qwen4.ps1"), $starter, (New-Object Text.UTF8Encoding $true))
 $bat = Join-Path $WorkDir "start-qwen4.bat"
-@"
-@echo off
-title Strata Qwen4 Uncensored $Quant
-set PYTHONUTF8=1
-cd /d "$R"
-"python\python.exe" "serve\server.py" --engine strata --config "$cfgPath" --port $Port
-if errorlevel 1 pause
-"@ | Set-Content -Encoding ASCII $bat
+"@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0start-qwen4.ps1`"" | Set-Content -Encoding ASCII $bat
+$batLoop = Join-Path $WorkDir "start-qwen4-loop.bat"
+if ($LOOPF) { "@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0start-qwen4.ps1`" -Loop" | Set-Content -Encoding ASCII $batLoop }
 try {
     $ws = New-Object -ComObject WScript.Shell
-    $lnk = $ws.CreateShortcut([IO.Path]::Combine([Environment]::GetFolderPath('Desktop'), "Qwen4 Uncensored.lnk"))
-    $lnk.TargetPath = $bat; $lnk.WorkingDirectory = $WorkDir; $lnk.Save()
-    Write-Host "Ярлык на рабочем столе: Qwen4 Uncensored"
-} catch { Write-Host "Ярлык не создался, запускай $bat" }
+    $desk = [Environment]::GetFolderPath('Desktop')
+    $lnk = $ws.CreateShortcut("$desk\Qwen4 Uncensored.lnk"); $lnk.TargetPath = $bat; $lnk.WorkingDirectory = $WorkDir; $lnk.WindowStyle = 7; $lnk.Save()
+    Write-Host "Ярлык: Qwen4 Uncensored (быстрый режим, MTP)"
+    if ($LOOPF) {
+        $lnk = $ws.CreateShortcut("$desk\Qwen4 Uncensored LOOP.lnk"); $lnk.TargetPath = $batLoop; $lnk.WorkingDirectory = $WorkDir; $lnk.WindowStyle = 7; $lnk.Save()
+        Write-Host "Ярлык: Qwen4 Uncensored LOOP (режим Loop; запуск одного ярлыка закрывает другой)"
+    }
+} catch { Write-Host "Ярлыки не создались, запускай $bat" }
 
-# ---------------------------------------------------------------- 9. запуск и проверка
 Step "9. Первый запуск"
-Start-Process $bat -WorkingDirectory $WorkDir
-Write-Host "Жду загрузку модели (1-5 минут)..."
+Start-Process $bat -WorkingDirectory $WorkDir -WindowStyle Minimized
+Write-Host "Жду загрузку модели (первый раз 3-8 минут: таблица PLE кладётся в ОЗУ)..."
 $ok = $false
-for ($i = 0; $i -lt 90; $i++) { Start-Sleep 5; try { if ((Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 3).loaded) { $ok = $true; break } } catch {} }
+for ($i = 0; $i -lt 150; $i++) { Start-Sleep 5; try { if ((Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 3).loaded) { $ok = $true; break } } catch {} }
 if ($ok) {
-    $body = @{ model = $cfg.model_name; max_tokens = 60; messages = @(@{ role = 'user'; content = 'Say hello in one short sentence.' }) } | ConvertTo-Json -Depth 4
+    $body = @{ model = "qwen4-35b-a3b-ud-q4_k_xl"; max_tokens = 200; messages = @(@{ role = 'user'; content = 'Write two sentences about the sea.' }) } | ConvertTo-Json -Depth 4
     try {
         $r = Invoke-RestMethod "http://127.0.0.1:$Port/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 300
-        Write-Host ("Модель ответила: {0}  ({1:N0} ток/с)" -f $r.choices[0].message.content, $r.timings.predicted_per_second) -ForegroundColor Green
+        Write-Host ("Модель ответила: {0}" -f $r.choices[0].message.content) -ForegroundColor Green
+        if ($r.timings.predicted_per_second) { Write-Host ("Скорость: {0:N0} ток/с (через 10-20 минут работы станет выше - сервер учит, какие эксперты держать в VRAM)" -f $r.timings.predicted_per_second) -ForegroundColor Green }
     } catch { Write-Warning "Сервер запущен, но тестовый запрос не прошёл: $($_.Exception.Message)" }
 } else {
-    Write-Warning "Модель не загрузилась за 7 минут. Посмотри окно сервера и лог: $(Join-Path $WorkDir 'engine.log')"
+    Write-Warning "Модель не загрузилась за 12 минут. Открой окно сервера (в панели задач) и лог: $(Join-Path $WorkDir 'engine.log')"
 }
 
 Step "Готово"
 Write-Host @"
-Сервер:   http://127.0.0.1:$Port/v1   (Anthropic-формат: http://127.0.0.1:$Port)
-Модель:   $($cfg.model_name)
-Запуск:   ярлык "Qwen4 Uncensored" на рабочем столе (или $bat)
+Сервер:   http://127.0.0.1:$Port/v1   (OpenAI)   и   http://127.0.0.1:$Port   (Anthropic, для Claude Code)
+Модель:   qwen4-35b-a3b-ud-q4_k_xl   ($Model)
+Чат в браузере: http://127.0.0.1:$Port/
+Запуск:   ярлык "Qwen4 Uncensored"$(if ($LOOPF) { ' или "Qwen4 Uncensored LOOP"' })   (выключить - закрыть окно сервера)
 
 В чат-приложении поставь:
   контекстное окно = $Context
-  максимум выходных токенов = $([math]::Min(32768, [int]($Context / 4)))
+  максимум выходных токенов = $([math]::Min(65536, [int]($Context / 4)))
   API-ключ не нужен (если поле обязательное - любой текст)
-
-Через 20-30 минут работы закрой окно сервера и запусти этот скрипт ещё раз:
-он включит набранный профиль экспертов, и модель станет быстрее.
 "@ -ForegroundColor Green
+if ($igpu) {
+    Write-Host @"
+Совет на +20-50% скорости: у тебя есть встроенная графика ($igpu).
+Подключи монитор к разъёму на МАТЕРИНСКОЙ плате, а не к видеокарте, и перезагрузись:
+Windows перестанет занимать видеопамять NVIDIA, и туда влезет больше экспертов модели.
+"@ -ForegroundColor Yellow
+} else {
+    Write-Host "Совет: закрой браузер/Discord/игры, пока работает модель - каждые свободные 500 МБ видеопамяти дают +5-10% скорости." -ForegroundColor Yellow
+}
 Start-Process explorer.exe $WorkDir
 if (-not $Yes) { Read-Host "Нажми Enter, чтобы закрыть" | Out-Null }
