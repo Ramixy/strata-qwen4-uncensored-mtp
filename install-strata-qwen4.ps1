@@ -95,7 +95,7 @@ function Get-File($url, $dest, [long]$size = 0, [string]$sha = "") {
         if (-not (Test-Path "$dest.part")) { Fail "Не удалось скачать $url. Проверь интернет и запусти скрипт снова." }
         Move-Item "$dest.part" $dest -Force
     }
-    if ($size -gt 0 -and (Get-Item $dest).Length -ne $size) { Fail "Файл $name скачан не полностью. Запусти скрипт снова." }
+    if ($size -gt 0 -and (Get-Item $dest).Length -ne $size -and -not $sha) { Fail "Файл $name скачан не полностью. Запусти скрипт снова." }   # с sha256 решает контрольная сумма
     if ($sha) {
         Write-Host "Проверяю контрольную сумму $name (1-3 минуты)..."
         $got = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
@@ -109,12 +109,12 @@ function Get-File($url, $dest, [long]$size = 0, [string]$sha = "") {
 # ple = тип таблицы PLE (Q4_1 Strata не читает -> скрипт без потерь переводит её в Q5_1).
 $AC = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"; $ACP = "Qwen4-35B-A3B-Uncensored"
 $MODELS = [ordered]@{
-    "AD-IQ2_XXS" = @{ repo = $AC; files = @(,@("$ACP-AD-IQ2_XXS.gguf", 23143640096, "9ace77da00c20fcd78bb4b3cb5e7d5d71b5c97566e5dbaf878fcdc6108301b1b")); ple = "Q4_0"; ram = 16; top1 = 76.8; note = "самый лёгкий, заметно глупее; не проверялся" }
-    "AD-IQ2_XS"  = @{ repo = $AC; files = @(,@("$ACP-AD-IQ2_XS.gguf",  24232929312, "ba60e8649bc513ef28d8da0b2bd9ed647cfc1dc841cf50ccd442f483f8ea6e54")); ple = "Q4_0"; ram = 24; top1 = 79.8; note = "для 24 ГБ ОЗУ; не проверялся" }
-    "AD-IQ3_S"   = @{ repo = $AC; files = @(,@("$ACP-AD-IQ3_S.gguf",    31091431456, "1c18a64d3ed618692cd98a254294b570e67575808a6ccba82ec774bde3cb96b5")); ple = "Q4_0"; ram = 32; top1 = 86.5; note = "для 32 ГБ ОЗУ, почти как 4 бита" }
+    "AD-IQ2_XXS" = @{ repo = $AC; files = @(,@("$ACP-AD-IQ2_XXS.gguf", 23139428640, "9ace77da00c20fcd78bb4b3cb5e7d5d71b5c97566e5dbaf878fcdc6108301b1b")); ple = "Q4_0"; ram = 16; top1 = 76.8; note = "самый лёгкий, заметно глупее; не проверялся" }
+    "AD-IQ2_XS"  = @{ repo = $AC; files = @(,@("$ACP-AD-IQ2_XS.gguf",  24229947680, "ba60e8649bc513ef28d8da0b2bd9ed647cfc1dc841cf50ccd442f483f8ea6e54")); ple = "Q4_0"; ram = 24; top1 = 79.8; note = "для 24 ГБ ОЗУ; не проверялся" }
+    "AD-IQ3_S"   = @{ repo = $AC; files = @(,@("$ACP-AD-IQ3_S.gguf",    31088349472, "1c18a64d3ed618692cd98a254294b570e67575808a6ccba82ec774bde3cb96b5")); ple = "Q4_0"; ram = 32; top1 = 86.5; note = "для 32 ГБ ОЗУ, почти как 4 бита" }
     "AD-IQ4_XS"  = @{ repo = $AC; files = @(,@("$ACP-AD-IQ4_XS.gguf",   35430220064, "b67d10ea4ec58280bf634092cd95f41dd3ae76c2cafde725998525240286f30b")); ple = "Q4_1"; ram = 48; top1 = 88.0; note = "самый быстрый при почти полном качестве; проверен: 74 ток/с на RTX 4060 8 ГБ" }
     "AD-Q4_K_M"  = @{ repo = $AC; files = @(,@("$ACP-AD-Q4_K_M.gguf",   38576714016, "3081f7e216cc65e1d07073a7df90917a175cc1d36a00b6f2aac5676d2d3ec683")); ple = "Q5_0"; ram = 48; top1 = 88.8; note = "чуть точнее IQ4_XS, но медленнее (~50 ток/с); проверен" }
-    "AD-Q5_K_M"  = @{ repo = $AC; files = @(,@("$ACP-AD-Q5_K_M.gguf",   43648165152, "670b00a7c5c21cba17dbc4c19433ef99078ee30d9a67d9a31389e79e512d5e63")); ple = "Q5_1"; ram = 64; top1 = 89.7; note = "для 64 ГБ ОЗУ и 12+ ГБ VRAM" }
+    "AD-Q5_K_M"  = @{ repo = $AC; files = @(,@("$ACP-AD-Q5_K_M.gguf",   43652587808, "670b00a7c5c21cba17dbc4c19433ef99078ee30d9a67d9a31389e79e512d5e63")); ple = "Q5_1"; ram = 64; top1 = 89.7; note = "для 64 ГБ ОЗУ и 12+ ГБ VRAM" }
     "AD-Q6_K"    = @{ repo = $AC; files = @(@("$ACP-AD-Q6_K-00001-of-00002.gguf", 44791266816, "0de606d6c622fb7ebc0b4e74eb2c399a9906a186cf9937c1cdd440a0b19d5a25"), @("$ACP-AD-Q6_K-00002-of-00002.gguf", 9350910976, "b0506541f9047ddbf5ab21ee180814ddbe436e052317e28b19ec96930757e5de")); ple = "Q8_0"; ram = 96; top1 = 0; note = "2 файла, для 96+ ГБ ОЗУ; не проверялся" }
     "Q8_0"       = @{ repo = $AC; files = @(@("$ACP-Q8_0-00001-of-00002.gguf",    44911526656, "bd743b3b5e435820f241c6e7cfe049d4e0af2f297e3051c02c1ffb7fa442def3"), @("$ACP-Q8_0-00002-of-00002.gguf",    15081705184, "09fdad04ff92f07e5acac8cdf9824e214c79d14ec5c2467419ee0df0cc12cfb8")); ple = "Q8_0"; ram = 128; top1 = 0; note = "2 файла, почти без потерь, для 128 ГБ ОЗУ; не проверялся" }
     "OU-Q4_K_M"  = @{ repo = "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF"; files = @(,@("Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf", 36007915296, "15de1f950864ffa55ab2dcfe1da06addb69cff87e83538afed2165024d329e05")); ple = "Q4_K"; ram = 48; top1 = 0; note = "прошлая модель (OpenUncensored), в тестах так же умна, 62 ток/с" }
