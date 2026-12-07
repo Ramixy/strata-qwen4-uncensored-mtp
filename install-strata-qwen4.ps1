@@ -47,6 +47,33 @@ function Menu($title, $items, $default) {
     if ($ans -match '^\d+$' -and [int]$ans -ge 1 -and [int]$ans -le $keys.Count) { return $keys[[int]$ans - 1] }
     return $default
 }
+function Show-Bar([double]$pct, [string]$text) {
+    $w = 30; $pct = [math]::Max(0, [math]::Min(100, $pct)); $n = [int]($w * $pct / 100)
+    Write-Host -NoNewline ("`r  [{0}{1}] {2,5:N1}%  {3}      " -f ([string][char]0x2588 * $n), ([string][char]0x2591 * ($w - $n)), $pct, $text)
+}
+function Invoke-Curl($url, $part, [long]$size) {
+    # curl качает в фоне (тихо), а здесь рисуется полоска: сколько скачано, скорость, сколько осталось
+    $p = Start-Process curl.exe -ArgumentList @("-L", "--fail", "--retry", "10", "--retry-delay", "5", "-C", "-", "-s", "-S", "-o", "`"$part`"", "`"$url`"") -NoNewWindow -PassThru
+    $null = $p.Handle                                                   # иначе ExitCode потом пустой
+    $hist = New-Object System.Collections.Generic.Queue[object]
+    while (-not $p.HasExited) {
+        Start-Sleep -Milliseconds 700
+        $cur = if (Test-Path $part) { (Get-Item $part).Length } else { 0 }
+        $now = Get-Date; $hist.Enqueue(@($now, $cur)); while ($hist.Count -gt 15) { [void]$hist.Dequeue() }
+        $first = $hist.Peek(); $dt = ($now - $first[0]).TotalSeconds
+        $speed = if ($dt -gt 0) { ($cur - $first[1]) / $dt } else { 0 }
+        $sp = "{0:N1} МБ/с" -f ($speed / 1MB)
+        if ($size -gt 0) {
+            $left = if ($speed -gt 0) { [TimeSpan]::FromSeconds(($size - $cur) / $speed) } else { $null }
+            $eta = if ($left) { if ($left.TotalHours -ge 1) { "{0}ч {1:D2}м" -f [int][math]::Floor($left.TotalHours), $left.Minutes } else { "{0}м {1:D2}с" -f $left.Minutes, $left.Seconds } } else { "..." }
+            Show-Bar (100.0 * $cur / $size) ("{0:N2} / {1:N2} ГБ   {2}   осталось {3}" -f ($cur / 1e9), ($size / 1e9), $sp, $eta)
+        } else {
+            Write-Host -NoNewline ("`r  скачано {0:N2} ГБ   {1}      " -f ($cur / 1e9), $sp)
+        }
+    }
+    Write-Host ""
+    return $p.ExitCode
+}
 function Get-File($url, $dest, [long]$size = 0, [string]$sha = "") {
     $ok = "$dest.ok"
     if ((Test-Path $dest) -and (Test-Path $ok)) { Write-Host "уже есть: $(Split-Path $dest -Leaf)"; return }
@@ -59,10 +86,10 @@ function Get-File($url, $dest, [long]$size = 0, [string]$sha = "") {
         if ((Test-Path $dest) -and -not (Test-Path "$dest.part")) { Move-Item $dest "$dest.part" }
         Write-Host "Скачиваю $name$(if ($size) { ' ({0:N1} ГБ)' -f ($size / 1e9) }) - обрыв не страшен, запусти скрипт снова и закачка продолжится"
         for ($t = 1; $t -le 20; $t++) {
-            & curl.exe -L --fail --retry 10 --retry-delay 5 -C - -o "$dest.part" $url
-            if ($LASTEXITCODE -eq 0) { break }
-            if ($LASTEXITCODE -eq 33 -or $LASTEXITCODE -eq 22) { break }    # уже докачано / сервер не отдаёт диапазон
-            Write-Host "обрыв (код $LASTEXITCODE), продолжаю... ($t/20)" -ForegroundColor Yellow; Start-Sleep 5
+            $code = Invoke-Curl $url "$dest.part" $size
+            if ($code -eq 0) { break }
+            if ($code -eq 33 -or $code -eq 22 -or ($size -gt 0 -and (Test-Path "$dest.part") -and (Get-Item "$dest.part").Length -eq $size)) { break }    # уже докачано / сервер не отдаёт диапазон
+            Write-Host "обрыв (код $code), продолжаю с того же места... ($t/20)" -ForegroundColor Yellow; Start-Sleep 5
         }
         if (-not (Test-Path "$dest.part")) { Fail "Не удалось скачать $url. Проверь интернет и запусти скрипт снова." }
         Move-Item "$dest.part" $dest -Force
@@ -222,15 +249,18 @@ Write-Host "Strata: $R"
 
 # ================================================================ 2. движок
 Step "2. Движок Strata под эту видеокарту"
-$ensure = "import sys; sys.path.insert(0, r'$R'); from strata_control import shape_engine as s; p = s.ensure('q4_lite', '$FEED'); print('ENGINE=' + str(p or ''))"
+$ensure = "import sys; sys.path.insert(0, r'$R'); from strata_control import shape_engine as s; p = s.ensure('q4_lite', '$FEED', progress=lambda pc: print('@@P ' + str(pc), flush=True)); print('ENGINE=' + str(p or ''))"
 Write-Host "Проверяю движок; если его нет или он старый - качаю (~600 МБ, 1-15 минут в зависимости от интернета, окно не закрывай)..." -ForegroundColor Yellow
 Push-Location $R
-$ENGINE = ""
+$ENGINE = ""; $barOn = $false
 $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"     # строки stderr питона - не ошибка скрипта
 & $PY -u -c $ensure 2>&1 | ForEach-Object {                           # -u: строки видны сразу, а не в конце
     $l = "$_"
-    if ($l -match '^ENGINE=') { $ENGINE = $l -replace '^ENGINE=', '' } else { Write-Host $l }
+    if ($l -match '^ENGINE=') { $ENGINE = $l -replace '^ENGINE=', '' }
+    elseif ($l -match '^@@P (\d+)') { $barOn = $true; Show-Bar ([int]$Matches[1]) "движок Strata (~600 МБ)" }
+    else { if ($barOn) { Write-Host ""; $barOn = $false }; Write-Host $l }
 }
+if ($barOn) { Write-Host "" }
 $ErrorActionPreference = $eap
 Pop-Location
 if (-not $ENGINE -or -not (Test-Path $ENGINE)) {
