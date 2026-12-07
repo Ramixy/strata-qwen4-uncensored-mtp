@@ -11,7 +11,8 @@ param(
     [string]$Loop     = "",   # on | off
     [string]$Thinking = "",   # off | on
     [int]   $Context  = 0,    # 32768 | 65536 | 131072 | 262144
-    [string]$Drive    = "",   # например D:
+    [string]$Drive    = "",   # например D:  (пусто = спросить)
+    [string]$Dir      = "",   # своя папка, например E:\AI  (пусто = спросить; Enter = корень выбранного диска)
     [string]$Source   = "",   # путь к уже скачанному .gguf (шард 1), чтобы не качать заново
     [int]   $Port     = 8080,
     [switch]$Yes              # без вопросов: всё рекомендованное
@@ -159,19 +160,51 @@ $srcGB  = (($M.files | ForEach-Object { $_[1] }) | Measure-Object -Sum).Sum / 1e
 $trunkGB = $srcGB - $PLE_GB[$M.ple]
 $needGB = [math]::Ceiling($srcGB + $trunkGB + 4 + $(if ($M.ple -eq "Q4_1") { 15.4 } else { 0 }))
 if ($Source) { $needGB = [math]::Ceiling($needGB - $srcGB) }
-if (-not $Drive) {
-    $best = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 -and $_.Root -match '^[A-Z]:\\$' } | Sort-Object Free -Descending | Select-Object -First 1
-    $d = Get-PSDrive D -ErrorAction SilentlyContinue
-    $Drive = if ($d -and $d.Free -gt ($needGB * 1GB)) { "D:" } else { $best.Name + ":" }
+function Test-Writable([string[]]$dirs) {
+    try {
+        foreach ($p in $dirs) {
+            New-Item -ItemType Directory -Force $p -ErrorAction Stop | Out-Null
+            $t = Join-Path $p ".write-test"; Set-Content $t "x" -ErrorAction Stop; Remove-Item $t -Force -ErrorAction Stop
+        }
+        return $true
+    } catch { return $false }
 }
-$Drive = $Drive.TrimEnd('\').TrimEnd(':') + ":"
-$free = [math]::Round((Get-PSDrive $Drive.TrimEnd(':')).Free / 1GB)
-Write-Host "`nДиск $Drive : свободно $free ГБ, нужно ~$needGB ГБ"
-if ($free -lt $needGB) { Fail "Не хватает места на $Drive. Освободи место или укажи другой диск:  ... -Drive E:" }
-$ModelsDir = "$Drive\ModelsQwen\$($M.repo -replace '/', '\')"
-$WorkDir   = "$Drive\ModelsStrata\qwen4-uncensored-$($Model.ToLower())"
-$SharedDir = "$Drive\ModelsStrata\qwen4-shared"
-New-Item -ItemType Directory -Force $ModelsDir, $WorkDir, $SharedDir | Out-Null
+$Base = $Dir
+while ($true) {
+    if (-not $Base) {
+        if (-not $Drive) {
+            $drives = @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Z]:\\$' -and $_.Free -gt 0 })
+            $items = [ordered]@{}
+            foreach ($d in $drives) {
+                $fr = [math]::Round($d.Free / 1GB)
+                $items["$($d.Name):"] = "{0}:  свободно {1} ГБ{2}" -f $d.Name, $fr, $(if ($fr -lt $needGB) { "  - мало места" } else { "" })
+            }
+            $fit = @($drives | Where-Object { $_.Free -gt $needGB * 1GB })
+            $def = if ($fit | Where-Object Name -eq 'D') { "D:" } elseif ($fit) { ($fit | Where-Object Name -ne 'C' | Sort-Object Free -Descending | Select-Object -First 1 | ForEach-Object { "$($_.Name):" }) } else { $null }
+            if (-not $def) { $def = if ($fit) { "C:" } else { "$(($drives | Sort-Object Free -Descending | Select-Object -First 1).Name):" } }
+            $Drive = Menu "Диск для модели (нужно ~$needGB ГБ свободного места):" $items $def
+        }
+        $Drive = $Drive.TrimEnd('\').TrimEnd(':') + ":"
+        $defDir = "$Drive\"
+        if ($Yes) { $Base = $defDir } else {
+            Write-Host "Папка: Enter = прямо на диске $Drive (создадутся папки ModelsQwen и ModelsStrata), или впиши свою, например $Drive\AI" -ForegroundColor Cyan
+            $ans = Read-Host "Папка"
+            $Base = if ($ans.Trim()) { $ans.Trim().Trim('"') } else { $defDir }
+        }
+    }
+    if ($Base -match '^[A-Za-z]:$') { $Base += '\' }
+    $retry = { param($why) Write-Host $why -ForegroundColor Yellow; if ($Yes) { Fail $why }; $script:Base = $null; $script:Drive = $null }
+    $root = try { [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Base)) } catch { "" }
+    if (-not $root -or -not (Test-Path $root)) { & $retry "Нет такого диска или пути: $Base. Выбери другой."; continue }
+    $free = [math]::Round((Get-PSDrive $root.Substring(0, 1)).Free / 1GB)
+    Write-Host "`nПапка $Base : на диске свободно $free ГБ, нужно ~$needGB ГБ"
+    if ($free -lt $needGB) { & $retry "На диске $($root.Substring(0, 2)) не хватает места ($free из ~$needGB ГБ). Выбери другой диск или освободи место."; continue }
+    $ModelsDir = Join-Path $Base "ModelsQwen\$($M.repo -replace '/', '\')"
+    $WorkDir   = Join-Path $Base "ModelsStrata\qwen4-uncensored-$($Model.ToLower())"
+    $SharedDir = Join-Path $Base "ModelsStrata\qwen4-shared"
+    if (Test-Writable @($ModelsDir, $WorkDir, $SharedDir)) { break }
+    & $retry "Windows не даёт писать в $Base (нет доступа). Выбери другую папку, например $env:USERPROFILE\Qwen4 или $($root.Substring(0, 2))\AI"
+}
 
 Write-Host "`nИтого: модель $Model, MTP $Mtp, Loop $Loop, контекст $Context, мышление $Thinking, папка $WorkDir" -ForegroundColor Green
 if (-not $Yes) { $go = Read-Host "Начинаем? (Enter = да, n = выйти)"; if ($go -match '^[nNтТ]') { exit 0 } }
