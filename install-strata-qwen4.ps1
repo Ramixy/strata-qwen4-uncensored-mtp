@@ -223,11 +223,16 @@ Write-Host "Strata: $R"
 # ================================================================ 2. движок
 Step "2. Движок Strata под эту видеокарту"
 $ensure = "import sys; sys.path.insert(0, r'$R'); from strata_control import shape_engine as s; p = s.ensure('q4_lite', '$FEED'); print('ENGINE=' + str(p or ''))"
+Write-Host "Проверяю движок; если его нет или он старый - качаю (~600 МБ, 1-15 минут в зависимости от интернета, окно не закрывай)..." -ForegroundColor Yellow
 Push-Location $R
-$out = & $PY -c $ensure 2>&1 | ForEach-Object { "$_" }
+$ENGINE = ""
+$eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"     # строки stderr питона - не ошибка скрипта
+& $PY -u -c $ensure 2>&1 | ForEach-Object {                           # -u: строки видны сразу, а не в конце
+    $l = "$_"
+    if ($l -match '^ENGINE=') { $ENGINE = $l -replace '^ENGINE=', '' } else { Write-Host $l }
+}
+$ErrorActionPreference = $eap
 Pop-Location
-$out | Where-Object { $_ -notmatch '^ENGINE=' } | ForEach-Object { Write-Host $_ }
-$ENGINE = ($out | Where-Object { $_ -match '^ENGINE=' } | Select-Object -Last 1) -replace '^ENGINE=', ''
 if (-not $ENGINE -or -not (Test-Path $ENGINE)) {
     $e = Get-ChildItem "$env:LOCALAPPDATA\Strata\components\shapes\q4_lite" -Recurse -Filter strata.exe -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($e) { $ENGINE = $e.FullName } else { Fail "Движок не установился. Обнови драйвер NVIDIA и запусти скрипт снова; если не поможет - пришли скриншот." }
