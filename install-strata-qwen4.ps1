@@ -1,5 +1,5 @@
 ﻿# install-strata-qwen4.ps1
-# Strata + Qwen4-35B-A3B Uncensored (AtomicChat / OpenUncensored) + MTP + Loop: установка в одну команду на любой ПК с NVIDIA (Windows).
+# Strata + Qwen4-35B-A3B Uncensored (AtomicChat / OpenUncensored) + MTP + Loop: установка в одну команду на любой ПК с NVIDIA или AMD Radeon (Windows).
 #   powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Ramixy/strata-qwen4-uncensored-mtp/main/install-strata-qwen4.ps1 -OutFile ~\install-strata-qwen4.ps1; & ~\install-strata-qwen4.ps1"
 # Скрипт спрашивает: квант модели, MTP, Loop, контекст, мышление, диск. Enter везде = рекомендованное для этого ПК.
 # Можно запускать повторно (другой квант, включить Loop и т.п.): готовые шаги пропускаются, закачки докачиваются.
@@ -124,15 +124,37 @@ $PLE_GB = @{ "Q4_0" = 11.5; "Q4_1" = 12.8; "Q5_0" = 14.1; "Q5_1" = 15.4; "Q8_0" 
 Step "0. Проверка компьютера"
 $vc = @(Get-CimInstance Win32_VideoController | ForEach-Object Name)
 Write-Host "Видеокарты: $($vc -join ', ')"
-if (($vc -join ' ') -notmatch 'NVIDIA') { Fail "Не найдена видеокарта NVIDIA. Эта сборка работает только на NVIDIA.`nЕсли NVIDIA стоит, но её нет в списке - поставь драйвер: https://www.nvidia.com/drivers" }
-$smi = @((Get-Command nvidia-smi -ErrorAction SilentlyContinue).Source, "$env:SystemRoot\System32\nvidia-smi.exe",
-         "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-if (-not $smi) { Fail "Видеокарта NVIDIA есть, но драйвер не установлен или очень старый.`nПоставь свежий драйвер (https://www.nvidia.com/drivers или NVIDIA App), перезагрузи ПК и запусти команду снова." }
-$g = (& $smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits | Select-Object -First 1).Split(',') | ForEach-Object Trim
-$gpuName = $g[0]; $vramGB = [math]::Round([double]$g[1] / 1024, 1); $driver = $g[2]
+$AMD_OK = 'RX\s*6[6-9]\d\d|RX\s*7\d{3}|RX\s*9\d{3}|Radeon.*(8060S|8050S)|Radeon\s+(PRO\s+)?(W7\d{3}|W9\d{3}|R9\d{3}|AI PRO)'   # RDNA2 (RX 6600+), RDNA3, RDNA4, Strix Halo
+if (($vc -join ' ') -match 'NVIDIA') {
+    $GPU = "nvidia"
+    $smi = @((Get-Command nvidia-smi -ErrorAction SilentlyContinue).Source, "$env:SystemRoot\System32\nvidia-smi.exe",
+             "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if (-not $smi) { Fail "Видеокарта NVIDIA есть, но драйвер не установлен или очень старый.`nПоставь свежий драйвер (https://www.nvidia.com/drivers или NVIDIA App), перезагрузи ПК и запусти команду снова." }
+    $g = (& $smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits | Select-Object -First 1).Split(',') | ForEach-Object Trim
+    $gpuName = $g[0]; $vramGB = [math]::Round([double]$g[1] / 1024, 1); $driver = $g[2]
+} elseif (($vc -join ' ') -match 'Radeon') {
+    $GPU = "amd"
+    # объём VRAM у AMD честно пишет только реестр (Win32_VideoController упирается в 4 ГБ); берём карту с самой большой памятью
+    $cls = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    $cards = Get-ChildItem $cls -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } |
+        Where-Object { $_.DriverDesc -match 'Radeon' } | ForEach-Object {
+            $mem = $_.'HardwareInformation.qwMemorySize'; if (-not $mem) { $mem = $_.'HardwareInformation.MemorySize' }
+            if ($mem -is [byte[]]) { $mem = if ($mem.Length -ge 8) { [BitConverter]::ToInt64($mem, 0) } else { [BitConverter]::ToInt32($mem, 0) } }
+            [pscustomobject]@{ name = $_.DriverDesc; mem = [double]$mem; driver = $_.DriverVersion } } | Sort-Object mem -Descending
+    $card = $cards | Select-Object -First 1
+    if (-not $card) { Fail "Видеокарта AMD есть, но драйвер не установлен. Поставь AMD Software: Adrenalin Edition (https://www.amd.com/support), перезагрузи ПК и запусти команду снова." }
+    $gpuName = $card.name; $vramGB = [math]::Round($card.mem / 1GB, 1); $driver = $card.driver
+    if ($gpuName -notmatch $AMD_OK) {
+        if ($gpuName -match 'RX\s*5\d{3}|RX\s*[45]\d0\b|Vega|R9|R7|HD\s*\d') { Fail "$gpuName не поддерживается: Strata работает на AMD RX 6600 и новее (RDNA2/3/4) и Ryzen AI Max (8060S)." }
+        Write-Warning "$gpuName нет в списке проверенных Strata карт AMD (RX 6600+, RX 7000, RX 9000, Ryzen AI Max). Попробую - если движок не встанет, значит не поддерживается."
+    }
+    if ($gpuName -match '8060S|8050S') { $vramGB = [math]::Max($vramGB, 16) }   # Strix Halo: общая память, отдаётся видеокарте по мере надобности
+} else {
+    Fail "Не найдена видеокарта NVIDIA или AMD Radeon (есть: $($vc -join ', ')).`nЕсли карта стоит, но её нет в списке - поставь драйвер: https://www.nvidia.com/drivers или https://www.amd.com/support"
+}
 $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
-$igpu = $vc | Where-Object { $_ -match 'Intel.*(UHD|Iris|Graphics)|AMD Radeon\(TM\) Graphics|Radeon Graphics' } | Select-Object -First 1
-Write-Host "GPU: $gpuName, $vramGB ГБ, драйвер $driver"
+$igpu = $vc | Where-Object { $_ -match 'Intel.*(UHD|Iris|Graphics)|AMD Radeon\(TM\) Graphics|^Radeon Graphics|AMD Radeon\(TM\) \d{3}M' -and $_ -ne $gpuName } | Select-Object -First 1
+Write-Host "GPU: $gpuName ($(if ($GPU -eq 'amd') { 'AMD, движок ROCm/HIP' } else { 'NVIDIA, движок CUDA' })), $vramGB ГБ, драйвер $driver"
 Write-Host "ОЗУ: $ramGB ГБ"
 if ($ramGB -lt 16) { Fail "Оперативной памяти $ramGB ГБ - этой модели нужно минимум 16 ГБ (лучше 48-64)." }
 if ($vramGB -lt 4) { Fail "Видеопамяти $vramGB ГБ - нужно минимум 4 ГБ." }
@@ -163,6 +185,9 @@ if (-not $Mtp) {
 }
 $Mtp = $Mtp.ToLower(); if ($Mtp -notin "q4", "q8", "off") { Fail "-Mtp: q4, q8 или off" }
 
+if ($GPU -eq "amd" -and $Loop -ne "off") {
+    Write-Host "`nLoop: на картах AMD Strata его пока не поддерживает - пропускаю (MTP работает)." -ForegroundColor Yellow; $Loop = "off"
+}
 if (-not $Loop) {
     $Loop = Menu "Loop (адаптер Strata: модель 'думает' каждое слово дважды - ответы чуть умнее, скорость ~30-40% ниже, MTP в этом режиме выключен):" ([ordered]@{
         "off" = "не ставить"
@@ -264,8 +289,8 @@ if ($barOn) { Write-Host "" }
 $ErrorActionPreference = $eap
 Pop-Location
 if (-not $ENGINE -or -not (Test-Path $ENGINE)) {
-    $e = Get-ChildItem "$env:LOCALAPPDATA\Strata\components\shapes\q4_lite" -Recurse -Filter strata.exe -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($e) { $ENGINE = $e.FullName } else { Fail "Движок не установился. Обнови драйвер NVIDIA и запусти скрипт снова; если не поможет - пришли скриншот." }
+    $e = Get-ChildItem "$env:LOCALAPPDATA\Strata\components\shapes\q4_lite" -Recurse -Filter strata.exe -ErrorAction SilentlyContinue | Where-Object { ($_.DirectoryName -match '-hip-') -eq ($GPU -eq 'amd') } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($e) { $ENGINE = $e.FullName } else { Fail "Движок не установился. Обнови драйвер видеокарты ($(if ($GPU -eq 'amd') { 'AMD Adrenalin' } else { 'NVIDIA' })) и запусти скрипт снова; если не поможет - пришли скриншот." }
 }
 $ENGDIR = Split-Path $ENGINE
 Write-Host "Движок: $ENGINE" -ForegroundColor Green
@@ -354,7 +379,8 @@ function Write-Cfg($path, [bool]$withLoop) {
     $c = [ordered]@{
         exe = $ENGINE; args = $a; cwd = $R; tokenizer = "$PACK\tokenizer"
         model_name = "qwen4-35b-a3b-ud-q4_k_xl"; arch = "qwen4exp_q4_lite"     # это имя Strata знает: так включаются её правила для Qwen4 (MTP, Loop)
-        log = (Join-Path $WorkDir $(if ($withLoop) { "engine-loop.log" } else { "engine.log" })); lib_dirs = @($ENGDIR)
+        log = (Join-Path $WorkDir $(if ($withLoop) { "engine-loop.log" } else { "engine.log" })); lib_dirs = $(if ($GPU -eq "amd") { @($ENGDIR, (Join-Path $ENGDIR "rocm\bin")) } else { @($ENGDIR) })
+        backend = $(if ($GPU -eq "amd") { "hip" } else { "cuda" })
         port = $Port; host = "127.0.0.1"; open_browser = $false
         effort = $(if ($withLoop) { "low" } elseif ($Thinking -eq "on") { "medium" } else { "off" })
         thinking = $(if ($withLoop -or $Thinking -eq "on") { "on" } else { "off" })
@@ -432,7 +458,7 @@ if ($igpu) {
     Write-Host @"
 Совет на +20-50% скорости: у тебя есть встроенная графика ($igpu).
 Подключи монитор к разъёму на МАТЕРИНСКОЙ плате, а не к видеокарте, и перезагрузись:
-Windows перестанет занимать видеопамять NVIDIA, и туда влезет больше экспертов модели.
+Windows перестанет занимать видеопамять основной видеокарты, и туда влезет больше экспертов модели.
 "@ -ForegroundColor Yellow
 } else {
     Write-Host "Совет: закрой браузер/Discord/игры, пока работает модель - каждые свободные 500 МБ видеопамяти дают +5-10% скорости." -ForegroundColor Yellow

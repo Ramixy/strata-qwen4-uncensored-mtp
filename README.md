@@ -1,4 +1,4 @@
-# Strata + Qwen4-35B-A3B Uncensored + MTP + Loop: установка в одну команду на любой ПК с NVIDIA (Windows)
+# Strata + Qwen4-35B-A3B Uncensored + MTP + Loop: установка в одну команду на любой ПК с NVIDIA или AMD Radeon (Windows)
 
 Локальная модель без цензуры. Работает без интернета и бесплатно. Устанавливается как в обычной Strata, только с меню.
 
@@ -14,7 +14,7 @@
 
 ## Установка одной командой
 
-1. Поставь свежий драйвер NVIDIA: https://www.nvidia.com/drivers или через NVIDIA App.
+1. Поставь свежий драйвер видеокарты: NVIDIA — https://www.nvidia.com/drivers (или NVIDIA App), AMD — AMD Software: Adrenalin Edition (https://www.amd.com/support).
 2. Открой **PowerShell** (Пуск → напиши `PowerShell` → Enter), вставь строку **целиком** и нажми Enter:
 
 ```powershell
@@ -73,6 +73,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
   - Работает, только когда включено мышление: в режиме LOOP оно включено (уровень low).
   - MTP в этом режиме выключен.
   - Обрабатывается один запрос за раз.
+
+## Видеокарты AMD
+
+Скрипт сам понимает, что стоит AMD Radeon, и ставит AMD-сборку движка Strata (ROCm/HIP). Её рантайм уже внутри движка, отдельный ROCm или HIP SDK ставить не нужно.
+
+| Поколение | Карты |
+|---|---|
+| RDNA2 | RX 6600 / 6650 / 6700 / 6750 / 6800 / 6900 / 6950 |
+| RDNA3 | RX 7600 / 7700 / 7800 / 7900, Radeon PRO W7000 |
+| RDNA4 | RX 9060 / 9070, Radeon AI PRO R9700 |
+| Strix Halo | Ryzen AI Max (Radeon 8060S / 8050S) |
+
+- **MTP работает.**
+- **Loop на AMD Strata пока не поддерживает**: скрипт его пропускает.
+- RX 5000 и старше (Vega, RX 580 и т.п.) не поддерживаются.
+- На AMD этот репозиторий не проверялся: карты под рукой не было. Проверено только, что AMD-движок принимает все флаги конфига. Если что-то не так, пришли скриншот окна сервера.
 
 ## Скорость: как выжать максимум
 
