@@ -7,13 +7,14 @@
 param(
     [Alias("Quant")]
     [string]$Model    = "",   # AD-IQ2_XXS | AD-IQ2_XS | AD-IQ3_S | AD-IQ4_XS | AD-Q4_K_M | AD-Q5_K_M | AD-Q6_K | Q8_0 | OU-Q4_K_M
-    [string]$Mtp      = "",   # q4 | q8 | off
+    [string]$Mtp      = "",   # q4 | q8 | off   (на движке Vulkan: on | off)
     [string]$Loop     = "",   # on | off
     [string]$Thinking = "",   # off | on
     [int]   $Context  = 0,    # 32768 | 65536 | 131072 | 262144
     [string]$Drive    = "",   # например D:  (пусто = спросить)
     [string]$Dir      = "",   # своя папка, например E:\AI  (пусто = спросить; Enter = корень выбранного диска)
     [string]$Source   = "",   # путь к уже скачанному .gguf (шард 1), чтобы не качать заново
+    [string]$Engine   = "",   # strata | vulkan  (пусто = по видеокарте: Strata на NVIDIA и AMD RX 6600+, llama.cpp Vulkan на остальных - RX 580, RX 5700, Vega, Intel Arc)
     [int]   $Port     = 8080,
     [switch]$Yes              # без вопросов: всё рекомендованное
 )
@@ -132,29 +133,32 @@ if (($vc -join ' ') -match 'NVIDIA') {
     if (-not $smi) { Fail "Видеокарта NVIDIA есть, но драйвер не установлен или очень старый.`nПоставь свежий драйвер (https://www.nvidia.com/drivers или NVIDIA App), перезагрузи ПК и запусти команду снова." }
     $g = (& $smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits | Select-Object -First 1).Split(',') | ForEach-Object Trim
     $gpuName = $g[0]; $vramGB = [math]::Round([double]$g[1] / 1024, 1); $driver = $g[2]
-} elseif (($vc -join ' ') -match 'Radeon') {
-    $GPU = "amd"
+} elseif (($vc -join ' ') -match 'Radeon|Arc') {
+    $GPU = if (($vc -join ' ') -match 'Radeon') { "amd" } else { "intel" }
     # объём VRAM у AMD честно пишет только реестр (Win32_VideoController упирается в 4 ГБ); берём карту с самой большой памятью
     $cls = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
     $cards = Get-ChildItem $cls -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } |
-        Where-Object { $_.DriverDesc -match 'Radeon' } | ForEach-Object {
+        Where-Object { $_.DriverDesc -match $(if ($GPU -eq "amd") { 'Radeon' } else { 'Arc' }) } | ForEach-Object {
             $mem = $_.'HardwareInformation.qwMemorySize'; if (-not $mem) { $mem = $_.'HardwareInformation.MemorySize' }
             if ($mem -is [byte[]]) { $mem = if ($mem.Length -ge 8) { [BitConverter]::ToInt64($mem, 0) } else { [BitConverter]::ToInt32($mem, 0) } }
             [pscustomobject]@{ name = $_.DriverDesc; mem = [double]$mem; driver = $_.DriverVersion } } | Sort-Object mem -Descending
     $card = $cards | Select-Object -First 1
-    if (-not $card) { Fail "Видеокарта AMD есть, но драйвер не установлен. Поставь AMD Software: Adrenalin Edition (https://www.amd.com/support), перезагрузи ПК и запусти команду снова." }
+    if (-not $card) { Fail "Видеокарта есть, но драйвер не установлен. Поставь драйвер ($(if ($GPU -eq 'amd') { 'AMD Software: Adrenalin Edition, https://www.amd.com/support' } else { 'Intel Arc, https://www.intel.com/content/www/us/en/download-center/home.html' })), перезагрузи ПК и запусти команду снова." }
     $gpuName = $card.name; $vramGB = [math]::Round($card.mem / 1GB, 1); $driver = $card.driver
-    if ($gpuName -notmatch $AMD_OK) {
-        if ($gpuName -match 'RX\s*5\d{3}|RX\s*[45]\d0\b|Vega|R9|R7|HD\s*\d') { Fail "$gpuName не поддерживается: Strata работает на AMD RX 6600 и новее (RDNA2/3/4) и Ryzen AI Max (8060S)." }
-        Write-Warning "$gpuName нет в списке проверенных Strata карт AMD (RX 6600+, RX 7000, RX 9000, Ryzen AI Max). Попробую - если движок не встанет, значит не поддерживается."
+    if ($GPU -eq "intel" -or $gpuName -notmatch $AMD_OK) {
+        if (-not $Engine) { $Engine = "vulkan" }
+        if ($Engine -eq "vulkan") { Write-Host "$gpuName Strata не поддерживает - ставлю движок llama.cpp (Vulkan): работает на любой карте с Vulkan, MTP тоже есть." -ForegroundColor Yellow }
     }
     if ($gpuName -match '8060S|8050S') { $vramGB = [math]::Max($vramGB, 16) }   # Strix Halo: общая память, отдаётся видеокарте по мере надобности
 } else {
     Fail "Не найдена видеокарта NVIDIA или AMD Radeon (есть: $($vc -join ', ')).`nЕсли карта стоит, но её нет в списке - поставь драйвер: https://www.nvidia.com/drivers или https://www.amd.com/support"
 }
+if (-not $Engine) { $Engine = "strata" }
+$Engine = $Engine.ToLower(); if ($Engine -notin "strata", "vulkan") { Fail "-Engine: strata или vulkan" }
+$VK = $Engine -eq "vulkan"
 $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
 $igpu = $vc | Where-Object { $_ -match 'Intel.*(UHD|Iris|Graphics)|AMD Radeon\(TM\) Graphics|^Radeon Graphics|AMD Radeon\(TM\) \d{3}M' -and $_ -ne $gpuName } | Select-Object -First 1
-Write-Host "GPU: $gpuName ($(if ($GPU -eq 'amd') { 'AMD, движок ROCm/HIP' } else { 'NVIDIA, движок CUDA' })), $vramGB ГБ, драйвер $driver"
+Write-Host "GPU: $gpuName ($(if ($VK) { 'движок llama.cpp Vulkan' } elseif ($GPU -eq 'amd') { 'AMD, движок Strata ROCm/HIP' } else { 'NVIDIA, движок Strata CUDA' })), $vramGB ГБ, драйвер $driver"
 Write-Host "ОЗУ: $ramGB ГБ"
 if ($ramGB -lt 16) { Fail "Оперативной памяти $ramGB ГБ - этой модели нужно минимум 16 ГБ (лучше 48-64)." }
 if ($vramGB -lt 4) { Fail "Видеопамяти $vramGB ГБ - нужно минимум 4 ГБ." }
@@ -176,16 +180,26 @@ if (-not $MODELS.Contains($Model)) { Fail "Неизвестная модель '
 $M = $MODELS[$Model]
 if ($ramGB -lt $M.ram) { Write-Warning "Для $Model желательно от $($M.ram) ГБ ОЗУ, у тебя $ramGB ГБ: будет медленнее." }
 
+if ($VK) {
+    if (-not $Mtp) {
+        $Mtp = Menu "MTP (ускоритель: модель угадывает несколько слов вперёд и проверяет за один проход; ответы те же):" ([ordered]@{
+            "on"  = "вкл - MTP-слой уже внутри файла модели, ничего докачивать не надо"
+            "off" = "выкл - только если с MTP что-то не так" }) "on"
+    }
+    $Mtp = $Mtp.ToLower(); if ($Mtp -in "q4", "q8") { $Mtp = "on" }; if ($Mtp -notin "on", "off") { Fail "-Mtp: on или off" }
+}
 $mtpRec = if ($vramGB -le 12.5) { "q4" } else { "q8" }
-if (-not $Mtp) {
+if (-not $VK -and -not $Mtp) {
     $Mtp = Menu "MTP (ускоритель: модель угадывает несколько слов вперёд, +40-60% скорости, ответы те же):" ([ordered]@{
         "q4"  = "MTP 4 бита  (~0.5 ГБ VRAM) - больше места экспертам, лучше для карт до 12 ГБ"
         "q8"  = "MTP 8 бит   (~0.9 ГБ VRAM) - чуть больше угаданных слов, для карт 16+ ГБ"
         "off" = "без MTP     - медленнее, только если с MTP что-то не так" }) $mtpRec
 }
-$Mtp = $Mtp.ToLower(); if ($Mtp -notin "q4", "q8", "off") { Fail "-Mtp: q4, q8 или off" }
+if (-not $VK) { $Mtp = $Mtp.ToLower(); if ($Mtp -notin "q4", "q8", "off") { Fail "-Mtp: q4, q8 или off" } }
 
-if ($GPU -eq "amd" -and $Loop -ne "off") {
+if ($VK -and $Loop -ne "off") {
+    Write-Host "`nLoop: это адаптер Strata, на движке llama.cpp его нет - пропускаю." -ForegroundColor Yellow; $Loop = "off"
+} elseif ($GPU -eq "amd" -and $Loop -ne "off") {
     Write-Host "`nLoop: на картах AMD Strata его пока не поддерживает - пропускаю (MTP работает)." -ForegroundColor Yellow; $Loop = "off"
 }
 if (-not $Loop) {
@@ -196,8 +210,8 @@ if (-not $Loop) {
 $Loop = $Loop.ToLower(); if ($Loop -notin "on", "off") { Fail "-Loop: on или off" }
 
 if ($Context -le 0) {
-    $ctxRec = if ($ramGB -ge 32) { 262144 } else { 131072 }
-    $Context = [int](Menu "Контекст (сколько текста модель держит в голове; память под него растёт по мере надобности):" ([ordered]@{
+    $ctxRec = if ($VK) { if ($vramGB -ge 12) { 65536 } else { 32768 } } elseif ($ramGB -ge 32) { 262144 } else { 131072 }   # на Vulkan память под контекст отнимается у экспертов в VRAM
+    $Context = [int](Menu "Контекст (сколько текста модель держит в голове; больше контекст = меньше места экспертам в видеопамяти на llama.cpp):" ([ordered]@{
         "32768" = "32K"; "65536" = "64K"; "131072" = "128K"; "262144" = "256K (максимум)" }) "$ctxRec")
 }
 if (-not $Thinking) {
@@ -210,7 +224,7 @@ $Thinking = $Thinking.ToLower(); if ($Thinking -notin "on", "off") { Fail "-Thin
 # ================================================================ диск
 $srcGB  = (($M.files | ForEach-Object { $_[1] }) | Measure-Object -Sum).Sum / 1e9
 $trunkGB = $srcGB - $PLE_GB[$M.ple]
-$needGB = [math]::Ceiling($srcGB + $trunkGB + 4 + $(if ($M.ple -eq "Q4_1") { 15.4 } else { 0 }))
+$needGB = if ($VK) { [math]::Ceiling($srcGB + 1) } else { [math]::Ceiling($srcGB + $trunkGB + 4 + $(if ($M.ple -eq "Q4_1") { 15.4 } else { 0 })) }
 if ($Source) { $needGB = [math]::Ceiling($needGB - $srcGB) }
 function Test-Writable([string[]]$dirs) {
     try {
@@ -261,6 +275,25 @@ while ($true) {
 Write-Host "`nИтого: модель $Model, MTP $Mtp, Loop $Loop, контекст $Context, мышление $Thinking, папка $WorkDir" -ForegroundColor Green
 if (-not $Yes) { $go = Read-Host "Начинаем? (Enter = да, n = выйти)"; if ($go -match '^[nNтТ]') { exit 0 } }
 
+# ================================================================ 1-2. движок
+if ($VK) {
+Step "1. Движок llama.cpp (Vulkan)"
+$LDIR = Join-Path $SharedDir "llama-vulkan"
+$LS = Get-ChildItem $LDIR -Recurse -Filter llama-server.exe -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $LS) {
+    $rels = Invoke-RestMethod "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" -TimeoutSec 60
+    $asset = $rels | ForEach-Object { $_.assets } | Where-Object { $_.name -match '^llama-b\d+-bin-win-vulkan-x64\.zip$' } | Select-Object -First 1
+    if (-not $asset) { Fail "Не нашёл сборку llama.cpp для Vulkan на GitHub. Запусти скрипт позже." }
+    New-Item -ItemType Directory -Force $LDIR | Out-Null
+    $zip = Join-Path $LDIR $asset.name
+    Get-File $asset.browser_download_url $zip ([long]$asset.size) ""
+    Expand-Archive $zip (Join-Path $LDIR ($asset.name -replace '\.zip$', '')) -Force
+    $LS = Get-ChildItem $LDIR -Recurse -Filter llama-server.exe | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $LS) { Fail "llama-server.exe не нашёлся в архиве $zip. Пришли скриншот." }
+}
+$LS = $LS.FullName
+Write-Host "Движок: $LS" -ForegroundColor Green
+} else {
 # ================================================================ 1. Strata Terminal
 Step "1. Strata Terminal"
 $R = "$env:LOCALAPPDATA\Strata\terminal\current"
@@ -294,6 +327,7 @@ if (-not $ENGINE -or -not (Test-Path $ENGINE)) {
 }
 $ENGDIR = Split-Path $ENGINE
 Write-Host "Движок: $ENGINE" -ForegroundColor Green
+}
 
 # ================================================================ 3. модель
 Step ("3. Модель {0} (~{1:N1} ГБ)" -f $Model, $srcGB)
@@ -307,6 +341,7 @@ if ($Source) {
     $SRC = Join-Path $ModelsDir $M.files[0][0]      # шард 1: в нём таблица PLE, остальные шарды Strata находит рядом
 }
 
+if (-not $VK) {
 # ================================================================ 4. ствол + pack
 Step "4. Готовлю модель для Strata (ствол из 40 слоёв + pack) - 5-15 минут"
 $TRUNK = Join-Path $WorkDir "trunk40.gguf"
@@ -393,6 +428,19 @@ function Write-Cfg($path, [bool]$withLoop) {
 Write-Cfg (Join-Path $WorkDir "strata-run.json") $false
 if ($LOOPF) { Write-Cfg (Join-Path $WorkDir "strata-run-loop.json") $true }
 Write-Host "резерв VRAM $reserve МБ, prefill $prefill, spec $spec, kv k8v4"
+} else {
+# ================================================================ 4. конфиг llama.cpp: самые быстрые настройки
+Step "4. Настройки llama.cpp под эту видеокарту"
+$cores = (Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum; if (-not $cores) { $cores = 4 }
+# --fit (по умолчанию в llama.cpp) сам кладёт в видеопамять столько слоёв и экспертов, сколько влезает, остальное - в ОЗУ;
+# поэтому -ngl / --n-cpu-moe НЕ задаём (иначе подбор выключается). Запас 512 МБ вместо 1 ГБ = больше экспертов в VRAM.
+$LA = @("-m", $SRC, "--alias", "qwen4-35b-a3b-ud-q4_k_xl", "--host", "127.0.0.1", "--port", "$Port",
+        "-c", "$Context", "-fa", "auto", "--fit", "on", "--fit-target", "512", "--jinja", "-t", "$cores", "--parallel", "1")
+if ($Mtp -eq "on") { $LA += @("--spec-type", "draft-mtp", "--spec-draft-n-max", $(if ($vramGB -ge 12) { "4" } else { "3" }), "--spec-draft-p-min", "0.5") }
+if ($Thinking -eq "off") { $LA += @("--reasoning-budget", "0") }
+[IO.File]::WriteAllText((Join-Path $WorkDir "llama-args.json"), (ConvertTo-Json @($LA)), (New-Object Text.UTF8Encoding $false))
+Write-Host "записан $(Join-Path $WorkDir 'llama-args.json'): $($LA -join ' ')"
+}
 
 # ================================================================ 8. запуск и ярлыки
 Step "8. Ярлыки запуска"
@@ -409,7 +457,21 @@ Set-Location "__R__"
 & "__R__\python\python.exe" "serve\server.py" --engine strata --config $cfg --port __PORT__
 if ($LASTEXITCODE) { Read-Host "Сервер остановился с ошибкой. Enter - закрыть" }
 '@
+if ($VK) {
+$starter = @'
+# Запуск Qwen4 Uncensored на llama.cpp (Vulkan). Сначала закрывает уже запущенную копию на этом порту.
+$W = Split-Path -Parent $MyInvocation.MyCommand.Path
+Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'llama-server.exe' -and $_.CommandLine -and $_.CommandLine.Contains('--port __PORT__') } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+$Host.UI.RawUI.WindowTitle = "Qwen4 Uncensored (llama.cpp Vulkan) - закрой окно, чтобы выключить"
+$a = @(Get-Content "$W\llama-args.json" -Raw | ConvertFrom-Json)
+& "__LS__" @a
+if ($LASTEXITCODE) { Read-Host "Сервер остановился с ошибкой. Enter - закрыть" }
+'@
+$starter = $starter.Replace("__LS__", $LS).Replace("__PORT__", "$Port")
+} else {
 $starter = $starter.Replace("__R__", $R).Replace("__PORT__", "$Port")
+}
 [IO.File]::WriteAllText((Join-Path $WorkDir "start-qwen4.ps1"), $starter, (New-Object Text.UTF8Encoding $true))
 $bat = Join-Path $WorkDir "start-qwen4.bat"
 "@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0start-qwen4.ps1`"" | Set-Content -Encoding ASCII $bat
@@ -428,18 +490,18 @@ try {
 
 Step "9. Первый запуск"
 Start-Process $bat -WorkingDirectory $WorkDir -WindowStyle Minimized
-Write-Host "Жду загрузку модели (первый раз 3-8 минут: таблица PLE кладётся в ОЗУ)..."
+Write-Host $(if ($VK) { "Жду загрузку модели (1-5 минут)..." } else { "Жду загрузку модели (первый раз 3-8 минут: таблица PLE кладётся в ОЗУ)..." })
 $ok = $false
-for ($i = 0; $i -lt 150; $i++) { Start-Sleep 5; try { if ((Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 3).loaded) { $ok = $true; break } } catch {} }
+for ($i = 0; $i -lt 150; $i++) { Start-Sleep 5; try { $h = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 3; if ($h.loaded -or $h.status -eq "ok") { $ok = $true; break } } catch {} }
 if ($ok) {
     $body = @{ model = "qwen4-35b-a3b-ud-q4_k_xl"; max_tokens = 200; messages = @(@{ role = 'user'; content = 'Write two sentences about the sea.' }) } | ConvertTo-Json -Depth 4
     try {
         $r = Invoke-RestMethod "http://127.0.0.1:$Port/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 300
         Write-Host ("Модель ответила: {0}" -f $r.choices[0].message.content) -ForegroundColor Green
-        if ($r.timings.predicted_per_second) { Write-Host ("Скорость: {0:N0} ток/с (через 10-20 минут работы станет выше - сервер учит, какие эксперты держать в VRAM)" -f $r.timings.predicted_per_second) -ForegroundColor Green }
+        if ($r.timings.predicted_per_second) { Write-Host ("Скорость: {0:N0} ток/с{1}" -f $r.timings.predicted_per_second, $(if ($VK) { "" } else { " (через 10-20 минут работы станет выше - сервер учит, какие эксперты держать в VRAM)" })) -ForegroundColor Green }
     } catch { Write-Warning "Сервер запущен, но тестовый запрос не прошёл: $($_.Exception.Message)" }
 } else {
-    Write-Warning "Модель не загрузилась за 12 минут. Открой окно сервера (в панели задач) и лог: $(Join-Path $WorkDir 'engine.log')"
+    Write-Warning "Модель не загрузилась за 12 минут. Открой окно сервера (в панели задач)$(if (-not $VK) { ' и лог: ' + (Join-Path $WorkDir 'engine.log') })"
 }
 
 Step "Готово"
